@@ -1,0 +1,12 @@
+{
+  "name": "@koin-harness/mobile",
+  "private": true,
+  "description": "Android Actions 조회와 iOS Simulator·Maestro 실행",
+  "type": "module",
+  "scripts": {
+    "test": "node --test src/*.test.mjs"
+  },
+  "dependencies": {
+    "@koin-harness/workflow": "workspace:*"
+  }
+}

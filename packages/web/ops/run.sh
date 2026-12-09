@@ -1,0 +1,43 @@
+#!/usr/bin/bash
+set -euo pipefail
+umask 077
+base="$HOME/.local/share/koin-stage-qa"
+run="$1"
+steps="${2:-800}"
+access="${3:-anonymous}"
+viewport="${4:-mobile}"
+mode="${5:-all}"
+[[ "$run" =~ ^[a-z0-9-]{1,64}$ && "$steps" =~ ^([1-9][0-9]?|[1-7][0-9]{2}|800)$ ]]
+[[ "$access" =~ ^(anonymous|authenticated)$ && "$viewport" =~ ^(mobile|desktop)$ && "$mode" =~ ^(all|free)$ ]]
+account=()
+if [[ "$access" == authenticated ]]; then
+  [[ -f "$base/stage-account.env" ]]
+  account=(--env-file "$base/stage-account.env")
+fi
+budget=(--steps "$steps")
+if [[ "$mode" == all ]]; then budget=(--all-screens --steps-per-entry 6 --steps "$steps"); fi
+exec 9>"$base/run.lock"
+flock -n 9
+issue_routes=()
+if [[ "$mode" == all ]]; then
+  if ! routes=$(timeout 30s "$base/publish-issues" --open-issue-routes); then
+    echo 'KOIN Stage QA: open issue lookup failed; continuing without issue exclusions.' >&2
+    routes=''
+  fi
+  issue_routes=(--env "KOIN_QA_ISSUE_ROUTES=$routes")
+fi
+exec /usr/bin/docker run --rm --init --pull never --read-only --user "$(id -u):$(id -g)" \
+  --memory 2048m --cpus 2 --pids-limit 384 --shm-size 256m --cap-drop ALL --cap-add SYS_CHROOT \
+  --security-opt no-new-privileges --security-opt "seccomp=$base/chromium-seccomp.json" \
+  --tmpfs /tmp:rw,nosuid,nodev,size=640m \
+  --mount "type=bind,src=$base/checkout,dst=/work,readonly" \
+  --mount "type=bind,src=$base/reports,dst=/work/.runs" \
+  --mount "type=bind,src=$HOME/.omp,dst=/qa-home/.omp" \
+  --mount "type=bind,src=$HOME/.local/bin/omp,dst=/opt/omp,readonly" \
+  --mount "type=bind,src=$base/omp-run,dst=/opt/omp-run,readonly" \
+  --env HOME=/tmp --env OMP_BIN=/opt/omp-run "${account[@]}" "${issue_routes[@]}" \
+  --env WEB_EXPLORE_MODEL=openai-codex/gpt-6.1-terra \
+  --env CHROME_BIN=/ms-playwright/chromium-1248/chrome-linux64/chrome \
+  --workdir /work mcr.microsoft.com/playwright@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f \
+  node packages/web/src/web-explore.mjs --checkout . --out ".runs/$run" \
+  --deployed-stage --access "$access" --viewport "$viewport" "${budget[@]}"

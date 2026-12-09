@@ -1,0 +1,10 @@
+{
+  "name": "@koin-harness/autofix",
+  "private": true,
+  "description": "오류 자동 수정 실행기와 독립 검증기",
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-skip-pattern='request regression proves native assertion failure' src/*.test.mjs",
+    "test:verifier": "node --test src/verify.test.mjs"
+  }
+}

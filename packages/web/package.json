@@ -1,0 +1,12 @@
+{
+  "name": "@koin-harness/web",
+  "private": true,
+  "description": "Stage 웹 탐색과 웹 화면 검증",
+  "type": "module",
+  "scripts": {
+    "test": "node --test src/*.test.mjs && python3 -m unittest discover -s ops -p 'test_*.py'"
+  },
+  "dependencies": {
+    "@koin-harness/workflow": "workspace:*"
+  }
+}

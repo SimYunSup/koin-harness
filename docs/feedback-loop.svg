@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="826" viewBox="0 0 1240 826" role="img" aria-labelledby="title desc">
+  <title id="title">리뷰·실행 피드백 루프</title>
+  <desc id="desc">기존 자동 수정·리뷰 하네스와 화면 순회의 결과를 결과 원장에 모은다. 원장은 실행 실패 코드, 사람이 올린 버그 이슈, 리뷰 답글 세 가지 신호를 담는다. 개선 루프는 군집을 진단하고 변경을 제안하며, 리플레이 게이트와 사람 승인을 통과한 변경만 실행기와 화면 순회에 배포한다. 검증기와 권한 경계는 수정 대상이 아니고, CI 정적 실패는 루프 밖에서 막는다.</desc>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#485c75"/></marker>
+    <style>text{font-family:'Malgun Gothic','Noto Sans CJK KR',sans-serif;fill:#162d46}.title{font-size:32px;font-weight:700}.sub{font-size:19px;fill:#344b64}.name{font-size:21px;font-weight:700}.col{font-size:18px;font-weight:700}.note{font-size:17px}.section{font-size:19px;fill:#284863;font-weight:700}.box{stroke:#7994ae;stroke-width:1.5;fill:#fff}.in{fill:#edf5ff}.iso{fill:#ecf8f1;stroke:#64967a}.end{fill:#fff5dc;stroke:#ad874a}.out{fill:#f1f3f6;stroke:#8d99a8}.lock{stroke-dasharray:7 5}.flow{fill:none;stroke:#485c75;stroke-width:2.5;marker-end:url(#arr)}.ret{stroke-dasharray:9 6}</style>
+  </defs>
+  <rect width="1240" height="826" fill="#f6f8fb"/>
+  <text x="36" y="53" class="title">리뷰·실행 피드백 루프</text>
+  <text x="36" y="88" class="sub">실패 분류, 버그 이슈, 리뷰 답글을 원장에 모아 반복 군집만 하네스 변경으로 옮긴다.</text>
+
+  <text x="36" y="146" class="section">01　기존 하네스</text>
+  <rect x="36" y="165" width="262" height="110" rx="10" class="box in"/>
+  <text x="56" y="202" class="name">입력</text>
+  <text x="56" y="232" class="note">오류 · 기존 PR · Slack 요청</text>
+  <text x="56" y="256" class="note">Sentry · Cloudflare · GitHub</text>
+
+  <rect x="338" y="165" width="262" height="110" rx="10" class="box"/>
+  <text x="358" y="202" class="name">큐 · 실행기</text>
+  <text x="358" y="232" class="note">모델이 리뷰 · 수정 후보 생성</text>
+  <text x="358" y="256" class="note">프롬프트 · 모델 · 예산</text>
+
+  <rect x="640" y="165" width="262" height="110" rx="10" class="box iso"/>
+  <text x="660" y="202" class="name">독립 검증</text>
+  <text x="660" y="232" class="note">verify.mjs · 격리 컨테이너</text>
+  <text x="660" y="256" class="note">타입 · 빌드 · smoke</text>
+
+  <rect x="942" y="165" width="262" height="110" rx="10" class="box end"/>
+  <text x="962" y="202" class="name">발행</text>
+  <text x="962" y="232" class="note">리뷰 지적 · 수정 커밋 · PR</text>
+  <text x="962" y="256" class="note">실패 시 분류 코드 댓글</text>
+
+  <path d="M298,220 L336,220" class="flow"/>
+  <path d="M600,220 L638,220" class="flow"/>
+  <path d="M902,220 L940,220" class="flow"/>
+
+  <text x="36" y="326" class="section">02　신호 수집</text>
+  <path d="M520,275 L520,338" class="flow"/>
+  <path d="M1073,275 L1073,338" class="flow"/>
+  <rect x="338" y="340" width="866" height="118" rx="10" class="box in"/>
+  <text x="358" y="374" class="name">결과 원장 · feedback.mjs collect</text>
+  <text x="358" y="410" class="col">실행 실패 코드</text>
+  <text x="358" y="436" class="note">PR 댓글의 failure 표식</text>
+  <text x="660" y="410" class="col">버그 이슈</text>
+  <text x="660" y="436" class="note">사람 제보 · 화면 순회 발행</text>
+  <text x="962" y="410" class="col">리뷰 답글</text>
+  <text x="962" y="436" class="note">수정함 · 기획 결정 · 중복</text>
+
+  <text x="36" y="494" class="section">03　개선 루프</text>
+  <path d="M1073,458 L1073,511" class="flow"/>
+
+  <rect x="942" y="513" width="262" height="110" rx="10" class="box"/>
+  <text x="962" y="550" class="name">① 군집 · clusters</text>
+  <text x="962" y="580" class="note">서로 다른 PR·이슈 3건 이상</text>
+  <text x="962" y="604" class="note">실패 코드 · 답글 유형 · 영역</text>
+
+  <rect x="640" y="513" width="262" height="110" rx="10" class="box"/>
+  <text x="660" y="550" class="name">② 변경 제안</text>
+  <text x="660" y="580" class="note">사람·에이전트가 PR로 작성</text>
+  <text x="660" y="604" class="note">리뷰 입력 · 실행기 · 순회</text>
+
+  <rect x="338" y="513" width="262" height="110" rx="10" class="box iso"/>
+  <text x="358" y="550" class="name">③ 회귀 판정 · gate</text>
+  <text x="358" y="580" class="note">같은 head 재리뷰와 대조</text>
+  <text x="358" y="604" class="note">기각 재발 없음 · 수용 유지</text>
+
+  <rect x="36" y="513" width="262" height="110" rx="10" class="box end"/>
+  <text x="56" y="550" class="name">④ 사람 승인 PR</text>
+  <text x="56" y="580" class="note">CODEOWNERS 리뷰</text>
+  <text x="56" y="604" class="note">규칙 활성화 · 비활성화</text>
+
+  <path d="M942,568 L904,568" class="flow"/>
+  <path d="M640,568 L602,568" class="flow"/>
+  <path d="M338,568 L300,568" class="flow"/>
+
+  <path d="M280,513 L280,300 L400,300 L400,277" class="flow ret"/>
+  <path d="M280,300 L167,300 L167,277" class="flow ret"/>
+  <text x="266" y="404" class="note" text-anchor="end">병합된 변경만</text>
+  <text x="266" y="428" class="note" text-anchor="end">실행기 · 순회에 반영</text>
+
+  <path d="M469,663 L469,625" class="flow"/>
+  <rect x="36" y="663" width="1168" height="60" rx="10" class="box iso lock"/>
+  <text x="56" y="701" class="name">잠금 영역</text>
+  <text x="180" y="700" class="note">verify.mjs · patch.mjs · 허용 목록 · 권한 경계. 모델과 개선 루프가 수정할 수 없다.</text>
+
+  <rect x="36" y="739" width="1168" height="60" rx="10" class="box out lock"/>
+  <text x="56" y="777" class="name">루프 밖</text>
+  <text x="180" y="776" class="note">CI 정적 실패 (Format · ESLint · TypeCheck)는 학습하지 않는다. 병합 전 게이트와 자동 포맷으로 막는다.</text>
+</svg>

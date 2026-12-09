@@ -1,0 +1,346 @@
+{
+  "about": "Human-labeled observations for findCandidate (web-explore.mjs). Every published Stage QA issue that a person judged becomes a row here: `defect` rows must produce `signature`, `not-defect` rows must produce no finding. Each signature keeps at least one not-defect control (`controlFor`) so a rule change cannot silently start over-reporting. States list only the fields that differ from an empty settled page.",
+  "cases": [
+    {
+      "id": "issue-204-clubs-header-messages-login-gate",
+      "source": "https://github.com/BCSDLab/BCSD_united/issues/204",
+      "label": "not-defect",
+      "note": "Anonymous click on the header 쪽지 link opens LoginRequiredModal in place; the URL stays by design.",
+      "step": {
+        "control": {
+          "intent": "messages",
+          "role": "link",
+          "region": "navigation",
+          "expectation": "navigation"
+        }
+      },
+      "before": {
+        "href": "/clubs"
+      },
+      "after": {
+        "href": "/clubs",
+        "capabilities": ["login-prompt"]
+      },
+      "signature": null,
+      "controlFor": "navigation-did-not-complete"
+    },
+    {
+      "id": "issue-202-room-header-messages-login-gate",
+      "source": "https://github.com/BCSDLab/BCSD_united/issues/202",
+      "label": "not-defect",
+      "note": "Same gate from /room; the page already shows a search field.",
+      "step": {
+        "control": {
+          "intent": "messages",
+          "role": "link",
+          "region": "navigation",
+          "expectation": "navigation"
+        }
+      },
+      "before": {
+        "href": "/room",
+        "capabilities": ["search-field"]
+      },
+      "after": {
+        "href": "/room",
+        "capabilities": ["search-field", "login-prompt"]
+      },
+      "signature": null,
+      "controlFor": "navigation-did-not-complete"
+    },
+    {
+      "id": "issue-203-shuttle-footer-messages-login-gate",
+      "source": "https://github.com/BCSDLab/BCSD_united/issues/203",
+      "label": "not-defect",
+      "note": "Same gate from the desktop footer 쪽지 link after scrolling.",
+      "step": {
+        "control": {
+          "intent": "messages",
+          "role": "link",
+          "region": "footer",
+          "expectation": "navigation"
+        }
+      },
+      "before": {
+        "href": "/bus/shuttle/page",
+        "scrollTop": 900
+      },
+      "after": {
+        "href": "/bus/shuttle/page",
+        "scrollTop": 900,
+        "capabilities": ["login-prompt"]
+      },
+      "signature": null,
+      "controlFor": "navigation-did-not-complete"
+    },
+    {
+      "id": "dead-link",
+      "label": "defect",
+      "note": "A same-origin link that neither navigates nor opens anything.",
+      "step": {
+        "control": {
+          "intent": "notice",
+          "role": "link",
+          "region": "content",
+          "expectation": "navigation"
+        }
+      },
+      "before": {
+        "href": "/"
+      },
+      "after": {
+        "href": "/"
+      },
+      "signature": "navigation-did-not-complete"
+    },
+    {
+      "id": "dead-link-behind-open-login-gate",
+      "label": "defect",
+      "note": "A gate that was already open before the click is not this link's answer.",
+      "step": {
+        "control": {
+          "intent": "notice",
+          "role": "link",
+          "region": "content",
+          "expectation": "navigation"
+        }
+      },
+      "before": {
+        "href": "/",
+        "capabilities": ["login-prompt"]
+      },
+      "after": {
+        "href": "/",
+        "capabilities": ["login-prompt"]
+      },
+      "signature": "navigation-did-not-complete"
+    },
+    {
+      "id": "link-opens-dialog",
+      "label": "not-defect",
+      "step": {
+        "control": {
+          "intent": "notice",
+          "role": "link",
+          "region": "content",
+          "expectation": "navigation"
+        }
+      },
+      "before": {
+        "href": "/"
+      },
+      "after": {
+        "href": "/",
+        "shownDialog": true
+      },
+      "signature": null,
+      "controlFor": "navigation-did-not-complete"
+    },
+    {
+      "id": "link-asks-reauthentication",
+      "label": "not-defect",
+      "step": {
+        "control": {
+          "intent": "settings",
+          "role": "link",
+          "region": "content",
+          "expectation": "navigation"
+        }
+      },
+      "before": {
+        "href": "/"
+      },
+      "after": {
+        "href": "/",
+        "authPrompt": true
+      },
+      "signature": null,
+      "controlFor": "navigation-did-not-complete"
+    },
+    {
+      "id": "search-link-lands-without-search",
+      "label": "defect",
+      "step": {
+        "goal": "navigate",
+        "control": {
+          "intent": "search",
+          "role": "button",
+          "region": "content",
+          "expectation": "none"
+        }
+      },
+      "before": {
+        "href": "/room",
+        "surfaces": ["housing"]
+      },
+      "after": {
+        "href": "/articles",
+        "surfaces": ["notice"]
+      },
+      "signature": "intent-destination-mismatch",
+      "expected": "search-field"
+    },
+    {
+      "id": "search-link-lands-on-search",
+      "label": "not-defect",
+      "step": {
+        "goal": "navigate",
+        "control": {
+          "intent": "search",
+          "role": "button",
+          "region": "content",
+          "expectation": "none"
+        }
+      },
+      "before": {
+        "href": "/room",
+        "surfaces": ["housing"]
+      },
+      "after": {
+        "href": "/room?q=1",
+        "surfaces": ["housing"],
+        "capabilities": ["search-field"]
+      },
+      "signature": null,
+      "controlFor": "intent-destination-mismatch"
+    },
+    {
+      "id": "expand-ignored",
+      "label": "defect",
+      "step": {
+        "control": {
+          "intent": "more",
+          "role": "button",
+          "region": "content",
+          "state": "collapsed",
+          "expectation": "expand"
+        }
+      },
+      "before": {
+        "href": "/"
+      },
+      "after": {
+        "href": "/",
+        "controls": [
+          {
+            "intent": "more",
+            "role": "button",
+            "region": "content",
+            "state": "collapsed",
+            "expectation": "expand"
+          }
+        ]
+      },
+      "signature": "announced-control-state-unchanged",
+      "expected": "expanded"
+    },
+    {
+      "id": "expand-works",
+      "label": "not-defect",
+      "step": {
+        "control": {
+          "intent": "more",
+          "role": "button",
+          "region": "content",
+          "state": "collapsed",
+          "expectation": "expand"
+        }
+      },
+      "before": {
+        "href": "/"
+      },
+      "after": {
+        "href": "/",
+        "controls": [
+          {
+            "intent": "more",
+            "role": "button",
+            "region": "content",
+            "state": "expanded",
+            "expectation": "collapse"
+          }
+        ]
+      },
+      "signature": null,
+      "controlFor": "announced-control-state-unchanged"
+    },
+    {
+      "id": "error-boundary-appears",
+      "label": "defect",
+      "before": {
+        "href": "/"
+      },
+      "after": {
+        "href": "/",
+        "renderedError": true
+      },
+      "signature": "rendered-error-boundary"
+    },
+    {
+      "id": "error-boundary-already-reported",
+      "label": "not-defect",
+      "before": {
+        "href": "/",
+        "renderedError": true
+      },
+      "after": {
+        "href": "/",
+        "renderedError": true
+      },
+      "signature": null,
+      "controlFor": "rendered-error-boundary"
+    },
+    {
+      "id": "overflow-appears",
+      "label": "defect",
+      "before": {
+        "href": "/"
+      },
+      "after": {
+        "href": "/",
+        "overflow": true
+      },
+      "signature": "horizontal-page-overflow"
+    },
+    {
+      "id": "overflow-already-reported",
+      "label": "not-defect",
+      "before": {
+        "href": "/",
+        "overflow": true
+      },
+      "after": {
+        "href": "/",
+        "overflow": true
+      },
+      "signature": null,
+      "controlFor": "horizontal-page-overflow"
+    },
+    {
+      "id": "protected-screen-renders-anonymously",
+      "label": "defect",
+      "protectedViews": ["/clubs/new"],
+      "before": {
+        "href": "/clubs"
+      },
+      "after": {
+        "href": "/clubs/new"
+      },
+      "signature": "anonymous-protected-screen"
+    },
+    {
+      "id": "protected-screen-asks-login",
+      "label": "not-defect",
+      "protectedViews": ["/clubs/new"],
+      "before": {
+        "href": "/clubs"
+      },
+      "after": {
+        "href": "/clubs/new",
+        "capabilities": ["login-form"]
+      },
+      "signature": null,
+      "controlFor": "anonymous-protected-screen"
+    }
+  ]
+}

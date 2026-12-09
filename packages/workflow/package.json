@@ -1,0 +1,12 @@
+{
+  "name": "@koin-harness/workflow",
+  "private": true,
+  "description": "작업 파일·상태·검증 판정, 보드, 피드백, 디자인 QA 도구",
+  "type": "module",
+  "exports": {
+    "./model": "./src/model.mjs"
+  },
+  "scripts": {
+    "test": "node --test src/*.test.mjs"
+  }
+}

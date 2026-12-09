@@ -1,0 +1,31 @@
+{
+  "name": "koin-harness",
+  "private": true,
+  "description": "KOIN 제품 하네스: Stage 웹 탐색, 웹·모바일 검증, 작업 흐름, 오류 자동 수정 실행기",
+  "type": "module",
+  "scripts": {
+    "test": "pnpm -r test",
+    "lint": "oxlint packages --deny-warnings",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
+    "development": "node packages/workflow/src/cli.mjs",
+    "development:board": "node packages/workflow/src/board.mjs",
+    "development:docs": "node packages/workflow/src/docs-check.mjs README.md docs/harness.md",
+    "development:tokens": "node packages/workflow/src/tokens.mjs",
+    "development:visual": "node packages/workflow/src/visual-diff.mjs",
+    "development:matrix": "node packages/workflow/src/verify-matrix.mjs",
+    "development:feedback": "node packages/workflow/src/feedback.mjs",
+    "development:web": "node packages/web/src/web-suite.mjs",
+    "development:explore": "node packages/web/src/web-explore.mjs",
+    "development:android": "node packages/mobile/src/android-suite.mjs"
+  },
+  "devDependencies": {
+    "oxfmt": "0.80.0",
+    "oxlint": "1.95.0"
+  },
+  "engines": {
+    "node": "24.22.1",
+    "pnpm": "12.16.1"
+  },
+  "packageManager": "pnpm@12.16.1"
+}
