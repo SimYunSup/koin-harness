@@ -39,12 +39,15 @@ trap 'exit 143' TERM
 
 mkdir -- "$stage/checkout"
 container=(/usr/bin/docker run --rm --pull never --read-only --cap-drop ALL --security-opt no-new-privileges
-    --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp
+    --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:exec
     --mount "type=bind,src=$stage/checkout,dst=/work" --workdir /work)
-# The host has no git: clone inside the pinned image, then test with the network off.
+# The host has no git or pnpm: clone and link inside the pinned image, then test with the network off.
 "${container[@]}" --entrypoint /bin/sh "$image" -ec '
     git clone --quiet "$1" .
     git -c advice.detachedHead=false checkout --quiet --detach "$2"
+    test -z "$(git status --porcelain)"
+    # Links the workspace packages only; no install scripts, no dev tools.
+    npx --yes pnpm@12.16.1 install --frozen-lockfile --prod --ignore-scripts >/dev/null
     test -z "$(git status --porcelain)"
     mkdir .runs
     printf "Prepared harness revision: "; git rev-parse HEAD
