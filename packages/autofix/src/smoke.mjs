@@ -142,7 +142,8 @@ try {
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       server.assertRunning();
       browser.assertRunning();
-      if (predicate()) return;
+      const result = await predicate();
+      if (result) return result;
       await delay(250);
     }
     throw new Error(`${description} timed out`);
@@ -292,17 +293,18 @@ try {
   )
     failures.push('Browser gateway did not return the real local D1 categories response');
   await waitUntil(() => inFlightRequests.size === 0, 'Desktop route requests');
-  const dom = await send('Runtime.evaluate', {
-    expression:
-      '({ path: location.pathname, text: document.body.innerText, elements: document.body.querySelectorAll("*").length })',
-    returnByValue: true,
-  });
-  const value = dom.result?.value;
+  const value = await waitUntil(async () => {
+    const dom = await send('Runtime.evaluate', {
+      expression:
+        '({ path: location.pathname, text: document.body?.innerText, elements: document.body?.querySelectorAll("*").length })',
+      returnByValue: true,
+    });
+    if (dom.exceptionDetails) throw new Error('Desktop DOM evaluation failed');
+    const snapshot = dom.result?.value;
+    return snapshot?.elements >= 3 && snapshot.text?.trim() ? snapshot : null;
+  }, 'Desktop application render');
   if (
-    !value ||
     value.path.replace(/\/$/, '') !== route.replace(/\/$/, '') ||
-    value.elements < 3 ||
-    !value.text?.trim() ||
     /something went wrong|internal server error|페이지를 불러오지 못했습니다/i.test(value.text)
   )
     failures.push('Route rendered no usable application or redirected');
@@ -358,7 +360,12 @@ try {
       break;
     }
     mobile = dom.result?.value;
-    if (route !== '/' || (mobile?.greeting?.trim() && mobile?.meal && !mobile.text?.includes('날씨 확인 중'))) break;
+    if (
+      mobile?.elements >= 3 &&
+      mobile.text?.trim() &&
+      (route !== '/' || (mobile.greeting?.trim() && mobile.meal && !mobile.text.includes('날씨 확인 중')))
+    )
+      break;
     await delay(250);
   }
   if (
