@@ -1,0 +1,15 @@
+{
+  "name": "@koin-harness/astra-review",
+  "private": true,
+  "description": "GitHub 멘션으로 실행하는 읽기 전용 PR 코드 리뷰와 댓글 게시",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && bun build src/cli.ts --compile --target=bun-linux-x64 --outfile dist/astra-review",
+    "test": "node --test src/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "6.0.3"
+  }
+}

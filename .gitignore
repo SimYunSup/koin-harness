@@ -1,4 +1,5 @@
 node_modules/
+packages/astra-review/dist/
 .runs/
 .wrangler/
 __pycache__/
