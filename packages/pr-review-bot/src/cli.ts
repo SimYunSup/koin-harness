@@ -25,7 +25,10 @@ const commands: Pick<ReviewIO, 'gh' | 'omp'> = {
     return stdout;
   },
   async omp(args, { cwd, timeout = 90_000 } = {}) {
-    const { stdout } = await exec('omp', args, { env, cwd, timeout, maxBuffer: 4 * 1024 * 1024 });
+    const run = exec('omp', args, { env, cwd, timeout, maxBuffer: 4 * 1024 * 1024 });
+    // omp는 stdin이 파이프면 EOF까지 입력을 기다린다(readPipedInput). 닫지 않으면 시작 단계에서 멈춰 제한 시간에 끊긴다.
+    run.child.stdin?.end();
+    const { stdout } = await run;
     return stdout;
   },
 };
