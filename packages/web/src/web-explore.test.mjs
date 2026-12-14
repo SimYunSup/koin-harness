@@ -8,6 +8,7 @@ import os from 'node:os';
 import {
   chooseEntry,
   completedSweepEntries,
+  sweepScope,
   explore,
   findCandidate,
   loadMemory,
@@ -469,40 +470,62 @@ test('missing login guards never use up the candidate budget of a sweep', async 
   assert.equal(result.candidates.at(-1).signature, 'horizontal-page-overflow');
 });
 
-test('a scheduled sweep neither opens excluded entries nor follows their links', async () => {
+test('a scheduled sweep avoids open-issue routes everywhere but skips covered screens only as entries', async () => {
   const opened = [];
+  const offered = [];
   const result = await explore({
     entries: ['/room', '/cafeteria', '/articles'],
-    skipRoutes: new Map([
-      ['/room', 'open-issue'],
-      ['/cafeteria', 'already-covered'],
-    ]),
+    stepsPerEntry: 1,
+    skipRoutes: new Map([['/room', 'open-issue']]),
+    coveredRoutes: new Set(['/cafeteria']),
     async openSession(entry) {
       opened.push(entry);
+      let path = entry;
       return {
         initialCounters: ZERO,
         counters: () => ZERO,
         observe: async () =>
-          observation(entry, {
-            controls: [
-              control('search', `${ORIGIN}/room/?from=list`),
-              { ...control('more', `${ORIGIN}/cafeteria`), index: 1 },
-            ],
-          }),
+          observation(
+            path,
+            path === entry
+              ? {
+                  controls: [
+                    control('search', `${ORIGIN}/room/?from=list`),
+                    { ...control('more', `${ORIGIN}/cafeteria`), index: 1 },
+                  ],
+                }
+              : {},
+          ),
+        async perform() {
+          path = '/cafeteria';
+          return true;
+        },
+        async goto(target) {
+          path = target;
+        },
         close: async () => {},
       };
     },
-    planner: async () => assert.fail('links to covered routes must not reach the planner'),
+    planner: async (view) => {
+      offered.push(view.controls.map(({ intent }) => intent));
+      return choose(view, 'more');
+    },
   });
   assert.deepEqual(opened, ['/articles']);
+  assert.deepEqual(offered, [['more']]);
+  assert.deepEqual(
+    result.trace.map(({ from, to }) => [from, to]),
+    [['/articles', '/cafeteria']],
+  );
   assert.deepEqual(
     result.coverage.map(({ outcome }) => outcome),
-    ['open-issue', 'already-covered', 'no-controls'],
+    ['open-issue', 'already-covered', 'step-budget'],
   );
 });
 
-for (const exclusion of ['open-issue', 'already-covered']) {
-  test(`a sweep resumes on the origin after implicit navigation to an ${exclusion} route`, async () => {
+{
+  const exclusion = 'open-issue';
+  test('a sweep resumes on the origin after implicit navigation to an open-issue route', async () => {
     const entry = '/articles';
     const controls = [control('more'), { ...control('notice'), index: 1 }];
     const visits = [];
@@ -591,9 +614,45 @@ test('only matching Stage build, mode, viewport, access and entry budget can res
   }
   const memory = await loadMemory(dir, 'current', 'anonymous', scope);
   assert.deepEqual([...memory.coveredEntries].sort(), ['/articles', '/shop']);
+  assert.equal(memory.sweepCycle, 0);
 });
 
-test('open issues, interrupted entries and partial step budgets do not become completed coverage', () => {
+test('a sweep resumes only the latest cycle and starts a new one once every screen was attempted', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'web-explore-cycle-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const scope = { appSha: 'a'.repeat(40), viewport: 'desktop', stepsPerEntry: 6 };
+  for (const [name, sweepCycle, coveredEntries] of [
+    ['first', undefined, ['/articles', '/shop', '/room']],
+    ['second', 1, ['/shop']],
+  ]) {
+    await mkdir(path.join(dir, name));
+    await writeFile(
+      path.join(dir, name, 'result.json'),
+      JSON.stringify({
+        ...scope,
+        access: 'anonymous',
+        target: DEPLOYED_STAGE,
+        mode: 'all-screens',
+        status: 'no-candidates',
+        coveredEntries,
+        ...(sweepCycle ? { sweepCycle } : {}),
+      }),
+    );
+  }
+  const memory = await loadMemory(dir, 'current', 'anonymous', scope);
+  assert.equal(memory.sweepCycle, 1);
+  assert.deepEqual([...memory.coveredEntries], ['/shop']);
+
+  const entries = ['/articles', '/shop', '/room'];
+  const openIssues = new Map([['/room', 'open-issue']]);
+  // Cycle 1 has not attempted /articles yet.
+  assert.deepEqual(sweepScope(entries, memory, openIssues), { cycle: 1, covered: memory.coveredEntries });
+  // Every screen but the open-issue one was attempted: the next run starts cycle 2 from nothing.
+  const done = { ...memory, coveredEntries: new Set(['/articles', '/shop']) };
+  assert.deepEqual(sweepScope(entries, done, openIssues), { cycle: 2, covered: new Set() });
+});
+
+test('exclusions, interrupted runs and partial step budgets do not count as attempted coverage', () => {
   const coverage = [
     ['/room', 'open-issue', 0],
     ['/bus', 'unavailable', 0],
@@ -603,8 +662,10 @@ test('open issues, interrupted entries and partial step budgets do not become co
     ['/articles', 'no-controls', 0],
     ['/clubs', 'planner-stopped', 5],
   ].map(([entry, outcome, steps]) => ({ entry, outcome, steps }));
+  // An unavailable screen was attempted; it is retried in the next cycle instead of every run.
   assert.deepEqual(completedSweepEntries(['/cafeteria'], coverage, 6), [
     '/cafeteria',
+    '/bus',
     '/timetable',
     '/articles',
     '/clubs',

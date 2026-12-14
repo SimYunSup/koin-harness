@@ -299,6 +299,7 @@ export async function explore({
   stepsPerEntry = 6,
   protectedViews,
   skipRoutes,
+  coveredRoutes,
 }) {
   const sweep = Array.isArray(entries) && entries.length > 0;
   const segments = sweep
@@ -385,7 +386,10 @@ export async function explore({
         termination = 'step-budget';
         break;
       }
-      const skip = sweep && skipRoutes?.get(routePath(segment.entry));
+      // Covered screens are not opened again this cycle, but other screens may still navigate through them.
+      const entryRoute = routePath(segment.entry);
+      const skip =
+        sweep && (skipRoutes?.get(entryRoute) ?? (coveredRoutes?.has(entryRoute) ? 'already-covered' : undefined));
       if (skip) {
         coverage.push({ entry: segment.entry, view: null, steps: 0, outcome: skip });
         continue;
@@ -652,8 +656,10 @@ export async function loadMemory(reportsDir, exclude, access = 'anonymous', scop
   const views = new Map();
   const entries = new Map();
   const entryViews = new Set();
-  const coveredEntries = new Set();
-  if (scope && !scope.appSha) return { tried, views, entries, entryViews, coveredEntries };
+  // Sweep coverage of the latest cycle only: a finished cycle starts over (see `sweepScope`).
+  let coveredEntries = new Set();
+  let sweepCycle = 0;
+  if (scope && !scope.appSha) return { tried, views, entries, entryViews, coveredEntries, sweepCycle };
   const names = await readdir(reportsDir).catch(() => []);
   const runs = [];
   for (const name of names) {
@@ -686,8 +692,14 @@ export async function loadMemory(reportsDir, exclude, access = 'anonymous', scop
       report.status !== 'harness-error' &&
       Array.isArray(report.coveredEntries)
     ) {
-      for (const entry of report.coveredEntries)
-        if (typeof entry === 'string' && ENTRY_PATH.test(entry)) coveredEntries.add(entry);
+      const cycle = Number.isSafeInteger(report.sweepCycle) && report.sweepCycle > 0 ? report.sweepCycle : 0;
+      if (cycle > sweepCycle) {
+        sweepCycle = cycle;
+        coveredEntries = new Set();
+      }
+      if (cycle === sweepCycle)
+        for (const entry of report.coveredEntries)
+          if (typeof entry === 'string' && ENTRY_PATH.test(entry)) coveredEntries.add(entry);
     }
     const entry = typeof report?.entry === 'string' && entryAllowed(report.entry) ? report.entry : '/';
     if (sameAccess) entries.set(entry, (entries.get(entry) ?? 0) + 1);
@@ -704,7 +716,7 @@ export async function loadMemory(reportsDir, exclude, access = 'anonymous', scop
       }
     }
   }
-  return { tried, views, entries, entryViews, coveredEntries };
+  return { tried, views, entries, entryViews, coveredEntries, sweepCycle };
 }
 
 /** Least-used static view (literal safe route, never a masked `:page`) reached earlier, `/` included. */
@@ -813,22 +825,32 @@ export async function stageRelease(origin, signal) {
   return null;
 }
 
-function scheduledExclusions(value, coveredEntries) {
+/** Open-issue routes are excluded everywhere: neither opened nor navigated to. */
+function issueExclusions(value) {
   const skips = new Map();
-  for (const entry of coveredEntries) skips.set(routePath(entry), 'already-covered');
   for (const entry of value.split('\n')) if (entryAllowed(entry)) skips.set(entry, 'open-issue');
   return skips;
 }
 
+/**
+ * A scheduled sweep opens each screen once per cycle. When every screen without an open issue was
+ * attempted, the next cycle starts empty so later runs keep exploring (the planner still prefers
+ * controls that earlier runs pressed least).
+ */
+export function sweepScope(entries, memory, openIssues) {
+  const covered = memory.coveredEntries;
+  const finished = entries.every((entry) => covered.has(entry) || openIssues.has(routePath(entry)));
+  return finished ? { cycle: memory.sweepCycle + 1, covered: new Set() } : { cycle: memory.sweepCycle, covered };
+}
+
+/** Entries this cycle attempted: everything but exclusions, interrupted runs and partial step budgets. */
+const UNATTEMPTED = new Set(['already-covered', 'open-issue', 'planner-failed', 'timeout', 'candidate-budget']);
+
 export function completedSweepEntries(previous, coverage, stepsPerEntry) {
   const completed = new Set(previous);
   for (const { entry, outcome, steps } of coverage) {
-    if (
-      outcome === 'no-controls' ||
-      outcome === 'planner-stopped' ||
-      (outcome === 'step-budget' && steps === stepsPerEntry)
-    )
-      completed.add(entry);
+    if (UNATTEMPTED.has(outcome) || (outcome === 'step-budget' && steps !== stepsPerEntry)) continue;
+    completed.add(entry);
   }
   return [...completed];
 }
@@ -888,7 +910,9 @@ async function main() {
   let deployedSha = deployed ? await stageRelease(origin, signal) : null;
   const scope = scheduled ? { appSha: deployedSha, viewport: values.viewport, stepsPerEntry } : undefined;
   const memory = await loadMemory(path.dirname(outDir), path.basename(outDir), values.access, scope);
-  const skipRoutes = scheduled ? scheduledExclusions(issueRoutes, memory.coveredEntries) : undefined;
+  const skipRoutes = scheduled ? issueExclusions(issueRoutes) : undefined;
+  const sweep = scheduled ? sweepScope(entries, memory, skipRoutes) : undefined;
+  const coveredRoutes = sweep ? new Set([...sweep.covered].map(routePath)) : undefined;
   const entry = entries ? entries[0] : chooseEntry(memory);
   const startedAt = new Date().toISOString();
   const webDir = path.join(checkout, 'apps', 'web');
@@ -975,6 +999,7 @@ async function main() {
       entries,
       stepsPerEntry,
       skipRoutes,
+      coveredRoutes,
       protectedViews: authenticated ? undefined : await loginOnlyViews(),
       capture: (session, name) => session.screenshot(path.join(outDir, name)),
     });
@@ -1001,7 +1026,7 @@ async function main() {
   }
   const coveredEntries =
     scheduled && deployedSha && result.status !== 'harness-error'
-      ? completedSweepEntries(memory.coveredEntries, result.coverage, stepsPerEntry)
+      ? completedSweepEntries(sweep.covered, result.coverage, stepsPerEntry)
       : undefined;
   const report = {
     ...identity,
@@ -1010,7 +1035,7 @@ async function main() {
     viewport: values.viewport,
     entry: entries ? null : entry,
     ...(entries ? { mode: 'all-screens', screens: entries.length, stepsPerEntry } : {}),
-    ...(coveredEntries ? { coveredEntries } : {}),
+    ...(coveredEntries ? { coveredEntries, sweepCycle: sweep.cycle } : {}),
     memoryRuns: [...memory.entries.values()].reduce((sum, count) => sum + count, 0),
     modelCalls,
     modelDecisions,

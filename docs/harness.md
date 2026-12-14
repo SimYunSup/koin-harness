@@ -174,7 +174,7 @@ pnpm development:explore --checkout . --deployed-stage \
 
 ### 정기 러너
 
-Rocky Desktop의 전용 QA 계정 cron이 `~/.local/share/koin-stage-qa/daily`(`packages/web/ops/daily.sh`)를 실행한다. 실행 시각에 따라 로그인·비로그인 × 모바일·데스크톱 조합을 돌아가며 `run`(`packages/web/ops/run.sh`)이 고정 Playwright 이미지의 Docker 컨테이너에서 배포된 Stage의 모든 화면을 탐색한다. 결과는 체크아웃의 `.runs/<run>`(호스트의 `~/.local/share/koin-stage-qa/reports/<run>`)에 남는다. 재현된 후보는 `publish-issues`(`packages/web/ops/publish-issues.py`)가 `whatever-thinking-ai` 계정으로 BCSD_united 이슈를 만들고, 열린 이슈의 경로는 다음 탐색의 후보에서 뺀다. 이어서 `fix-findings`(`packages/web/ops/fix-findings.py`)가 등록 후 7일이 지난 미해결 이슈의 수정 패치를 만들고, 체크아웃의 `packages/autofix/src/stage-gh-pr.mjs`가 독립 검증한 뒤에만 봇 fork에서 PR을 연다.
+Rocky Desktop의 전용 QA 계정 cron이 `~/.local/share/koin-stage-qa/daily`(`packages/web/ops/daily.sh`)를 실행한다. 실행 시각에 따라 로그인·비로그인 × 모바일·데스크톱 조합을 돌아가며 `run`(`packages/web/ops/run.sh`)이 고정 Playwright 이미지의 Docker 컨테이너에서 배포된 Stage의 모든 화면을 탐색한다. 결과는 체크아웃의 `.runs/<run>`(호스트의 `~/.local/share/koin-stage-qa/reports/<run>`)에 남는다. 같은 Stage 배포·접근·화면 크기에서는 이전 실행이 시도한 화면을 진입점으로 다시 열지 않는다. 다른 화면에서 그 화면으로 이동하는 것은 막지 않는다. 열린 이슈가 없는 모든 화면을 한 번씩 시도하면 다음 실행부터 처음부터 다시 돈다. 이때 플래너는 이전 실행에서 덜 누른 컨트롤을 먼저 고른다. 재현된 후보는 `publish-issues`(`packages/web/ops/publish-issues.py`)가 `whatever-thinking-ai` 계정으로 BCSD_united 이슈를 만든다. 열린 이슈의 경로는 다음 탐색에서 열지도, 이동하지도 않는다. 이어서 `fix-findings`(`packages/web/ops/fix-findings.py`)가 등록 후 7일이 지난 미해결 이슈의 수정 패치를 만들고, 체크아웃의 `packages/autofix/src/stage-gh-pr.mjs`가 독립 검증한 뒤에만 봇 fork에서 PR을 연다.
 
 배포·롤백은 `packages/web/ops/install.sh`로 한다.
 
