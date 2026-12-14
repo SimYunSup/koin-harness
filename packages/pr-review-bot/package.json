@@ -1,0 +1,15 @@
+{
+  "name": "@koin-harness/pr-review-bot",
+  "private": true,
+  "description": "새 PR을 한 번 검토하고 이후 GitHub 멘션에 응답하는 리뷰 봇",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && bun build src/cli.ts --compile --target=bun-linux-x64 --outfile dist/pr-review-bot",
+    "test": "node --test src/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "6.0.3"
+  }
+}

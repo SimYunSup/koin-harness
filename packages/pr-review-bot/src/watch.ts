@@ -1,4 +1,4 @@
-import { BOT_ID, OPERATOR_ID, REPOS, type Family } from './config.ts';
+import { BOT_ID, OPERATOR_ID, type Config, type Family } from './config.ts';
 
 interface User {
   id: number;
@@ -6,6 +6,7 @@ interface User {
 }
 interface Pull {
   number: number;
+  created_at: string;
   draft: boolean;
   user: User | null;
   head: { sha: string };
@@ -26,21 +27,32 @@ interface Job {
 interface Cursor {
   since: string;
   pending: Record<string, Job>;
+  awaitingReady?: string[];
 }
-export type State = Partial<Record<(typeof REPOS)[number], Cursor>>;
+export type State = Partial<Record<string, Cursor>>;
 
 const mention =
   /(?<![\p{L}\p{N}_@-])@whatever-thinking-ai(?![\p{L}\p{N}_-])(?:\s+review(?![\p{L}\p{N}_-]))?(?:\s+(sol|opus|astra|fable)(?![\p{L}\p{N}_-]))?/giu;
 const restricted: Record<Family, boolean> = { astra: true, fable: true, sol: false, opus: false };
 
-export function collect(old: Cursor | undefined, now: string, pulls: Pull[], comments: Comment[]): Cursor {
+export function collect(
+  old: Cursor | undefined,
+  now: string,
+  pulls: Pull[],
+  comments: Comment[],
+  defaultFamily: Config['defaultFamily'],
+): Cursor {
   const pending: Cursor['pending'] = {};
   if (!old) return { since: now, pending };
+  const awaitingReady = new Set(old.awaitingReady);
   const heads = new Map<string, string>();
   for (const pr of pulls) {
-    if (pr.draft || pr.user?.type !== 'User' || pr.user.id === BOT_ID) continue;
+    if (pr.user?.type !== 'User' || pr.user.id === BOT_ID) continue;
     const n = String(pr.number);
+    if (pr.created_at >= old.since && pr.created_at < now) awaitingReady.add(n);
+    if (pr.draft) continue;
     heads.set(n, pr.head.sha);
+    if (awaitingReady.delete(n)) pending[n] = { attempt: 0, head: pr.head.sha, family: defaultFamily };
     const retry = old.pending[n];
     if (retry?.head === pr.head.sha) pending[n] = retry;
   }
@@ -57,13 +69,13 @@ export function collect(old: Cursor | undefined, now: string, pulls: Pull[], com
     if (!operator && families.some((family) => restricted[family])) continue;
     const family = families.at(-1);
     const selected = jobs.get(n);
-    if (!selected || (family && (operator || !restricted[selected]))) jobs.set(n, family ?? 'sol');
+    if (!selected || (family && (operator || !restricted[selected]))) jobs.set(n, family ?? defaultFamily);
   }
   for (const [n, family] of jobs) pending[n] = { attempt: 0, family, head: heads.get(n)! };
-  return { since: now, pending };
+  return { since: now, pending, awaitingReady: [...awaitingReady] };
 }
 
-interface WatchIO {
+interface WatchIO extends Config {
   gh: (args: string[]) => Promise<string>;
   save: (state: State) => void;
   dispatch: (repo: string, number: string, job: Job) => Promise<void>;
@@ -75,8 +87,11 @@ export async function watch(state: State, io: WatchIO) {
     const rows: T[][] = JSON.parse(await io.gh(['--paginate', '--slurp', path]));
     return rows.flat();
   }
-  const ready = new Set<(typeof REPOS)[number]>();
-  for (const repo of REPOS) {
+  for (const repo of Object.keys(state)) {
+    if (!io.repos.has(repo)) delete state[repo];
+  }
+  const ready = new Set<string>();
+  for (const repo of io.repos) {
     const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
     const old = state[repo];
     try {
@@ -90,7 +105,7 @@ export async function watch(state: State, io: WatchIO) {
           for (const comment of page) comments.push(comment);
         }
       }
-      state[repo] = collect(old, now, pulls, comments);
+      state[repo] = collect(old, now, pulls, comments, io.defaultFamily);
     } catch {
       io.log(`${repo} poll failed`);
       continue;
@@ -114,5 +129,5 @@ export async function watch(state: State, io: WatchIO) {
       io.save(state);
     }
   }
-  if (ready.size !== REPOS.length) throw new Error('Some repositories could not be polled');
+  if (ready.size !== io.repos.size) throw new Error('Some repositories could not be polled');
 }

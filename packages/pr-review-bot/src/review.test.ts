@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
-import { BOT_ID, REPOS } from './config.ts';
+import { BOT_ID } from './config.ts';
 import { review, type ReviewIO } from './review.ts';
 
-const repo = REPOS[0];
+const repo = 'Example/Approved';
+const repos = new Set([repo]);
 const endpoint = `repos/${repo}/pulls/42`;
 const head = 'a'.repeat(40);
 const base = 'b'.repeat(40);
@@ -51,6 +52,7 @@ function fixture({
   let inputFile: string | undefined;
   const posts: unknown[] = [];
   const io: ReviewIO = {
+    repos,
     async gh(args) {
       if (args[0] === 'user') return JSON.stringify({ id: BOT_ID, login: 'test-bot' });
       if (args[0] === `repos/${repo}`) return JSON.stringify({ id: 10, full_name: canonical, visibility });
@@ -110,6 +112,7 @@ test('allowlist, canonical name, public visibility and stale heads gate the diff
     review(
       { ...options, repo: 'example/not-approved' },
       {
+        repos,
         gh: async () => assert.fail('allowlist must run before GitHub'),
         omp: async () => assert.fail('allowlist must run before OMP'),
       },
@@ -150,7 +153,7 @@ test('posts only a COMMENT review pinned to the verified head', async () => {
     {
       commit_id: head,
       event: 'COMMENT',
-      body: '<!-- astra-review family=sol model=openai-codex/gpt-6.10-sol -->\n### 변경 요약\n새로운 값을 추가합니다.',
+      body: '<!-- pr-review-bot family=sol model=openai-codex/gpt-6.10-sol -->\n### 변경 요약\n새로운 값을 추가합니다.',
       comments: [{ path: 'demo.ts', line: 2, side: 'RIGHT', body: `**[P2]** ${finding.body}` }],
     },
   ]);

@@ -173,7 +173,7 @@ importers:
         specifier: 1.95.0
         version: 1.95.0
 
-  packages/astra-review:
+  packages/pr-review-bot:
     devDependencies:
       '@types/node':
         specifier: 24.10.1

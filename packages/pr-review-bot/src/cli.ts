@@ -2,20 +2,20 @@ import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { parseArgs, promisify } from 'node:util';
-import { FAMILIES } from './config.ts';
+import { parseArgs, parseEnv, promisify } from 'node:util';
+import { configuration, FAMILIES } from './config.ts';
 import { review, type ReviewIO } from './review.ts';
 import { watch, type State } from './watch.ts';
 
 const exec = promisify(execFile);
-const home = join(homedir(), '.local', 'share', 'astra-review');
-const root = join(home, 'astra-review-watch');
+const home = join(homedir(), '.local', 'share', 'pr-review-bot');
+const root = join(home, 'watch');
 const file = join(root, 'state.json');
 const env = { ...process.env };
 for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_HOST', 'GH_REPO']) delete env[key];
-env.GH_CONFIG_DIR = join(home, 'gh-astra-review-bot');
+env.GH_CONFIG_DIR = join(home, 'gh');
 env.GH_PROMPT_DISABLED = '1';
-const io: ReviewIO = {
+const commands: Pick<ReviewIO, 'gh' | 'omp'> = {
   async gh(args) {
     const { stdout } = await exec('gh', ['api', '--hostname', 'github.com', ...args], {
       env,
@@ -31,15 +31,22 @@ const io: ReviewIO = {
 };
 
 async function main() {
+  const path = join(home, 'review.env');
+  const config = configuration({ ...(existsSync(path) ? parseEnv(readFileSync(path, 'utf8')) : {}), ...process.env });
+  const io: ReviewIO = { ...commands, repos: config.repos };
   const { positionals, values } = parseArgs({
     allowPositionals: true,
-    options: { family: { type: 'string', default: 'sol' }, publish: { type: 'boolean', default: false } },
+    options: {
+      family: { type: 'string', default: config.defaultFamily },
+      publish: { type: 'boolean', default: false },
+    },
   });
   const [target] = positionals;
   if (target === 'watch' && process.argv.length === 3) {
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const state: State = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
     await watch(state, {
+      ...config,
       gh: io.gh,
       save(next) {
         writeFileSync(`${file}.tmp`, JSON.stringify(next), { mode: 0o600 });
@@ -59,7 +66,7 @@ async function main() {
   );
   const family = FAMILIES.find((name) => name === values.family?.toLowerCase());
   if (positionals.length !== 1 || !match || !family) {
-    throw new Error('Usage: astra-review watch | owner/repo#123 [--family sol|opus|astra|fable] [--publish]');
+    throw new Error('Usage: pr-review-bot watch | owner/repo#123 [--family sol|opus|astra|fable] [--publish]');
   }
   const result = await review({ repo: match[1] ?? match[2], number: match[3], family, publish: values.publish }, io);
   console.log(JSON.stringify(result));

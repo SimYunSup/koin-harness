@@ -1,9 +1,10 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BOT_ID, REPOS, type Family } from './config.ts';
+import { BOT_ID, type Family } from './config.ts';
 
 export type ReviewIO = {
+  repos: ReadonlySet<string>;
   gh: (args: string[]) => Promise<string>;
   omp: (args: string[], options?: { cwd?: string; timeout?: number }) => Promise<string>;
 };
@@ -24,7 +25,7 @@ findings: Report only actionable regressions introduced by the change and demons
 Use findings only with nonempty findings. Use clean with [] if the diff is reviewable and shows no actionable regression. Use inconclusive with [] if missing context prevents a reliable assessment; never invent a finding. Use no mentions, raw HTML, or approval language.`;
 
 const sha = /^[0-9a-f]{40}$/;
-const marker = /^<!-- astra-review family=(sol|opus|astra|fable) model=([a-z0-9./-]+) -->\r?(?:\n|$)/;
+const marker = /^<!-- (?:pr-review-bot|astra-review) family=(sol|opus|astra|fable) model=([a-z0-9./-]+) -->\r?(?:\n|$)/;
 const snapshot = /(?:^|[-.])(?:[0-9]{8}|[0-9]{4}[-.][0-9]{2}[-.][0-9]{2})(?:[-.]|$)/;
 
 function object(value: unknown): Record<string, unknown> {
@@ -171,7 +172,7 @@ function decodeReview(raw: string, model: string, anchors: ReadonlySet<string>) 
 
 export async function review(options: ReviewOptions, io: ReviewIO): Promise<ReviewResult | undefined> {
   const { repo, number, family, expectedHead, publish } = options;
-  if (!REPOS.some((allowed) => allowed === repo)) throw new Error(`Repository not allowed: ${repo}`);
+  if (!io.repos.has(repo)) throw new Error(`Repository not allowed: ${repo}`);
   if (!/^[1-9][0-9]{0,8}$/.test(number)) throw new Error('Invalid pull request number.');
   if (expectedHead !== undefined && !sha.test(expectedHead)) throw new Error('Invalid expected head SHA.');
   const endpoint = `repos/${repo}/pulls/${number}`;
@@ -237,7 +238,7 @@ export async function review(options: ReviewOptions, io: ReviewIO): Promise<Revi
   await assertRevision();
   const model = await resolveModel(family, io.omp);
 
-  const cwd = await mkdtemp(join(tmpdir(), 'astra-review-'));
+  const cwd = await mkdtemp(join(tmpdir(), 'pr-review-bot-'));
   try {
     const input = join(cwd, 'review-input.txt');
     await writeFile(input, `${instructions}\nPR: ${repo}#${number}\nDIFF\n${patch}`);
@@ -270,7 +271,7 @@ export async function review(options: ReviewOptions, io: ReviewIO): Promise<Revi
     if (!publish || result.verdict === 'inconclusive') return result;
 
     if (await publishedModel()) return result;
-    let body = `<!-- astra-review family=${family} model=${model} -->\n### 변경 요약\n${result.summary}`;
+    let body = `<!-- pr-review-bot family=${family} model=${model} -->\n### 변경 요약\n${result.summary}`;
     if (!result.inline.length) body += '\n\n검토한 변경에서 수정이 필요한 문제를 발견하지 못했습니다.';
     const payload = {
       commit_id: head,

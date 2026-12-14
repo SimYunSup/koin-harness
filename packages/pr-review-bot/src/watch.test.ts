@@ -1,12 +1,26 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BOT_ID, OPERATOR_ID, REPOS } from './config.ts';
-import { collect, watch, type Comment, type State } from './watch.ts';
+import { BOT_ID, OPERATOR_ID, configuration } from './config.ts';
+import { collect as poll, watch, type Comment, type State } from './watch.ts';
+
+const config = configuration({
+  PR_REVIEW_REPOS: 'example/one,example/two,example/three',
+  PR_REVIEW_DEFAULT_FAMILY: 'sol',
+});
+function collect(...args: [Parameters<typeof poll>[0], string, (typeof pull)[], Comment[]]) {
+  return poll(...args, config.defaultFamily);
+}
 
 const since = '2026-12-10T10:00:00Z';
 const now = '2026-12-10T10:01:00Z';
 const member = { id: 123, type: 'User' };
-const pull = { number: 5, user: member, draft: false, head: { sha: 'a'.repeat(40) } };
+const pull = {
+  number: 5,
+  created_at: '2026-12-09T10:00:00Z',
+  user: member,
+  draft: false,
+  head: { sha: 'a'.repeat(40) },
+};
 const old = { since, pending: {} };
 const comment: Comment = {
   body: '@whatever-thinking-ai',
@@ -20,6 +34,37 @@ const inline = {
   issue_url: undefined,
   pull_request_url: 'https://api.github.com/repos/BCSDLab/KOIN_iOS/pulls/5',
 };
+
+test('runtime settings reject absent or unsafe allowlists and privileged default families', () => {
+  for (const repos of [undefined, '', '*', 'org/..', 'org/repo?query', 'org/repo,']) {
+    assert.throws(() => configuration({ PR_REVIEW_REPOS: repos, PR_REVIEW_DEFAULT_FAMILY: 'sol' }), /REPOS/);
+  }
+  for (const family of [undefined, 'astra', 'fable', 'other']) {
+    assert.throws(() => configuration({ PR_REVIEW_REPOS: 'org/repo', PR_REVIEW_DEFAULT_FAMILY: family }), /FAMILY/);
+  }
+  assert.deepEqual(
+    [...configuration({ PR_REVIEW_REPOS: 'org/one, org/two,org/one', PR_REVIEW_DEFAULT_FAMILY: 'opus' }).repos],
+    ['org/one', 'org/two'],
+  );
+});
+
+test('first ready PR triggers once, later pushes require a new mention', () => {
+  const fresh = { ...pull, created_at: since };
+  const first = poll(old, now, [fresh], [], 'opus');
+  assert.equal(first.pending[5].family, 'opus');
+  const pushed = { ...fresh, head: { sha: 'c'.repeat(40) } };
+  const later = '2026-12-10T10:02:00Z';
+  const done = { ...first, pending: {} };
+  assert.deepEqual(poll(done, later, [pushed], [], 'opus').pending, {});
+  assert.equal(poll(done, later, [pushed], [{ ...inline, created_at: now }], 'opus').pending[5].head, pushed.head.sha);
+  const draft = collect(old, now, [{ ...fresh, draft: true }], []);
+  assert.deepEqual(draft.pending, {});
+  assert.equal(collect(draft, later, [fresh], []).pending[5].head, fresh.head.sha);
+  assert.equal(
+    collect(old, now, [fresh], [{ ...comment, body: '@whatever-thinking-ai opus' }]).pending[5].family,
+    'opus',
+  );
+});
 
 test('no backfill, implicit review, or retry on a new revision', () => {
   assert.deepEqual(collect(undefined, now, [pull], [comment]).pending, {});
@@ -51,13 +96,14 @@ test('inline or ordinary mentions only count from authorized humans in the curre
 });
 
 test('one failed repository keeps its cursor while sibling requests retry at most three times', async () => {
-  const [united, android, ios] = REPOS;
+  const [united, android, ios] = config.repos;
   const state: State = { [united]: old, [android]: old, [ios]: old };
   const attempts: string[] = [];
   const saves: State[] = [];
   for (let tick = 0; tick < 4; tick++) {
     await assert.rejects(
       watch(state, {
+        ...config,
         async gh(args) {
           const path = args.at(-1)!;
           if (path.includes(united)) throw new Error('unavailable');
