@@ -33,19 +33,20 @@ class IssueEvidenceTest(unittest.TestCase):
         self.candidate['reproduction'] = {'steps': [], 'capabilities': [], 'surfaces': ['housing']}
         self.assertEqual(self.findings(), {})
 
-    def test_issue_identifies_action_and_destination_without_uploading_authenticated_screenshots(self):
+    def test_issue_identifies_action_and_destination_with_authenticated_screenshots(self):
         click = {'action': 'click', 'from': '/room', 'to': '/articles', 'occurrence': 2,
                  'control': {'intent': 'search', 'role': 'button', 'region': 'content'}}
         self.candidate['reproduction'] = {'steps': [click], 'capabilities': [], 'surfaces': ['notice']}
         (key, finding), = self.findings().items()
-        _, body = PUBLISH['render'](key, finding, None, lambda *_: self.fail('authenticated screenshot uploaded'))
+        _, body = PUBLISH['render'](key, finding, None, lambda _, directory, name: f'https://example.test/{name}')
         self.assertIn('[/room/2](https://stage.koreatech.in/room/2)', body)
         self.assertIn('본문의 검색 버튼 클릭 (같은 유형 중 2번째): `/room` → `/articles`', body)
         self.assertIn('기대: 검색 입력란이 표시됩니다.', body)
         self.assertIn('실제: `/articles`', body)
         self.assertIn('배포 커밋: 확인되지 않음', body)
         self.assertIn('확인되지 않은 요소: 검색 입력란을 찾지 못했습니다.', body)
-        self.assertIn('비공개 실행 기록에만 보관', body)
+        self.assertIn('![처음 발견한 화면](https://example.test/01-observed-1.png)', body)
+        self.assertIn('![재실행 화면](https://example.test/02-replay-1.png)', body)
         click['to'] = '/articles?q=private-value'
         self.assertEqual(self.findings(), {})
 
@@ -55,7 +56,8 @@ class IssueEvidenceTest(unittest.TestCase):
         self.assertEqual(len(self.findings()), 1)
         self.report['access'] = 'anonymous'
         (key, finding), = self.findings().items()
-        PUBLISH['render'](key, finding, None, lambda *_: self.fail('protected screen screenshot uploaded'))
+        _, body = PUBLISH['render'](key, finding, None, lambda _, directory, name: f'https://example.test/{name}')
+        self.assertIn('![처음 발견한 화면](https://example.test/01-observed-1.png)', body)
 
     def test_anonymous_issue_embeds_both_observed_and_replayed_screenshots(self):
         self.report['access'] = 'anonymous'

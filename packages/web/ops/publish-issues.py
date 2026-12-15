@@ -200,16 +200,13 @@ def render(key, finding, previous, save_screenshot):
         app = report.get("appSha")
         lines.append(f"- 실행: `{report['runId']}` · {report['startedAt']} · 하네스: `{report['harnessSha'][:7]}`"
                      + (f" · 배포 커밋: `{app[:7]}`" if app else " · 배포 커밋: 확인되지 않음"))
-        if report.get("access") == "anonymous" and sig != "anonymous-protected-screen":
-            shots = []
-            for field, label in (("observed", "처음 발견한 화면"), ("repeated", "재실행 화면")):
-                url = save_screenshot(key, directory, candidate.get(field))
-                if url:
-                    shots.extend([f"### {label}", "", f"![{label}]({url})", ""])
-            if shots:
-                lines.extend(["", *shots])
-        elif candidate.get("observed") or candidate.get("repeated"):
-            lines.extend(["", "스크린샷은 계정·보호 화면 정보 노출을 막기 위해 비공개 실행 기록에만 보관합니다."])
+        shots = []
+        for field, label in (("observed", "처음 발견한 화면"), ("repeated", "재실행 화면")):
+            url = save_screenshot(key, directory, candidate.get(field))
+            if url:
+                shots.extend([f"### {label}", "", f"![{label}]({url})", ""])
+        if shots:
+            lines.extend(["", *shots])
     lines += ["", f"<!-- {MARKER}{key} -->"]
     return title, "\n".join(lines)
 
