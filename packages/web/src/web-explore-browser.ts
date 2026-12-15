@@ -118,9 +118,20 @@ export type CdpEvents = {
   'Page.frameRequestedNavigation': { frameId: string; url: string };
   'Page.windowOpen': { url: string };
   'Page.javascriptDialogOpening': { type: string };
+  'Runtime.exceptionThrown': { exceptionDetails: ExceptionDetails };
   'Target.attachedToTarget': { sessionId: string; targetInfo: { targetId: string; type: string } };
   'Browser.downloadWillBegin': object;
 };
+
+/** `Runtime.exceptionThrown` details: an uncaught exception or unhandled rejection in the page. */
+export interface ExceptionDetails {
+  text?: string;
+  url?: string;
+  lineNumber?: number;
+  columnNumber?: number;
+  exception?: { className?: string; description?: string; value?: unknown };
+  stackTrace?: { callFrames?: { functionName?: string; url?: string; lineNumber?: number; columnNumber?: number }[] };
+}
 
 /** The slice of a DevTools session `guardPage` drives; `connect` in web-scenario.ts supplies one. */
 export interface CdpSession {
@@ -212,6 +223,42 @@ export function sentryError(envelope: unknown): ErrorReport {
   }
   return { message: 'Sentry 이벤트를 읽지 못했습니다' };
 }
+
+/**
+ * What the debugger says about an uncaught page exception. The harness does not depend on the app
+ * reporting its own errors: without this, a page whose error reporting is off or broken looks healthy.
+ */
+export function pageException(details: ExceptionDetails): ErrorReport {
+  const { exception } = details;
+  const [summary = ''] = (exception?.description ?? '').split('\n');
+  const type = exception?.className;
+  const message =
+    (type && summary.startsWith(`${type}: `) ? summary.slice(type.length + 2) : summary) ||
+    (typeof exception?.value === 'string' ? exception.value : details.text);
+  const frame = details.stackTrace?.callFrames?.[0];
+  const url = frame?.url || details.url;
+  const line = frame?.lineNumber ?? details.lineNumber;
+  const column = frame?.columnNumber ?? details.columnNumber;
+  return Object.fromEntries(
+    Object.entries({
+      type: clip(type, 80),
+      message: clip(message, 300),
+      // CDP positions are zero-based; reports use the one-based positions a stack trace prints.
+      location:
+        url && line !== undefined
+          ? clip(`${URL.parse(url)?.pathname ?? url}:${line + 1}:${(column ?? 0) + 1}`, 200)
+          : undefined,
+      function: clip(frame?.functionName, 120),
+    }).filter(([, value]) => value !== undefined),
+  );
+}
+
+// The guard fails every request it blocks, so a failed fetch the page did not catch is the
+// harness's doing (or the environment's), never evidence of a product defect.
+const NETWORK_ERROR =
+  /Failed to fetch|NetworkError|Load failed|Network request failed|net::ERR_|ERR_BLOCKED_BY_CLIENT/i;
+// An uncaught exception reaches both the debugger and the app's own error tunnel within moments.
+const SAME_ERROR_MS = 5000;
 
 // Report shape only: origin-relative path without query, identifier-like segments masked.
 function requestWhere(url: string, origin: string) {
@@ -484,8 +531,30 @@ export async function guardPage(
   const requestLog = new Map<string, number>();
   // One entry per counted `reportedError`, so counter snapshots slice the errors between them.
   const reportedErrors: ErrorReport[] = [];
+  const lastSeen = new Map<string, { source: string; at: number }>();
+  let blockedScripts = 0;
   const note = (key: string) => {
     if (requestLog.has(key) || requestLog.size < REQUEST_LOG_LIMIT) requestLog.set(key, (requestLog.get(key) ?? 0) + 1);
+  };
+  // Counts one page error. `source` is who told us: the debugger or the app's own error tunnel.
+  const reportError = (error: ErrorReport, source: 'debugger' | 'app') => {
+    if (NETWORK_ERROR.test(`${error.type ?? ''} ${error.message ?? ''}`)) {
+      note('network-error (not counted)');
+      return;
+    }
+    // A third-party script the guard blocked never defined its global; code that then names it is not a product defect.
+    if (blockedScripts > 0 && error.type === 'ReferenceError') {
+      note('blocked-dependency-error (not counted)');
+      return;
+    }
+    const identity = `${error.type ?? ''}\n${error.message ?? ''}`;
+    const earlier = lastSeen.get(identity);
+    const now = Date.now();
+    lastSeen.set(identity, { source, at: now });
+    if (earlier && earlier.source !== source && now - earlier.at < SAME_ERROR_MS) return;
+    counters.reportedError += 1;
+    reportedErrors.push(error);
+    note(source === 'app' ? 'reported-error POST /monitoring' : 'uncaught-exception');
   };
   const pending = new Set<string>();
   let changed = Date.now();
@@ -537,12 +606,11 @@ export async function guardPage(
       void cdp.send('Fetch.continueRequest', { requestId }).catch(fail);
     } else {
       counters[disposition] += 1;
+      if (disposition === 'external' && event.resourceType === 'Script') blockedScripts += 1;
       if (disposition !== 'background') note(`${disposition} ${request.method} ${requestWhere(request.url, origin)}`);
       // The blocked Sentry envelope still tells us the page hit an uncaught error; only item types are read.
       else if (URL.parse(request.url)?.pathname === '/monitoring' && /"type":"event"/.test(request.postData ?? '')) {
-        counters.reportedError += 1;
-        reportedErrors.push(sentryError(request.postData));
-        note('reported-error POST /monitoring');
+        reportError(sentryError(request.postData), 'app');
       }
       void cdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }).catch(fail);
     }
@@ -577,6 +645,7 @@ export async function guardPage(
     counters.navigation += 1;
     note(`window-open ${requestWhere(url, origin)}`);
   });
+  cdp.on('Runtime.exceptionThrown', ({ exceptionDetails }) => reportError(pageException(exceptionDetails), 'debugger'));
   cdp.on('Page.javascriptDialogOpening', ({ type }) => {
     counters.navigation += 1;
     note(`dialog ${type}`);

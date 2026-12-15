@@ -49,6 +49,12 @@ MISSING_UI = {
 CONTROLS = {"search": "검색", "passwordChange": "비밀번호 변경", "login": "로그인",
             "button": "버튼", "link": "링크", "tab": "탭"}
 ACT_REQUIRED = {"intent-destination-mismatch", "navigation-did-not-complete", "announced-control-state-unchanged"}
+# 운영 빌드의 React는 오류를 번호로만 알린다. 자주 나오는 번호는 뜻을 함께 적는다.
+REACT_ERROR = re.compile(r"Minified React error #(\d+)")
+REACT_ERRORS = {
+    code: "서버가 그린 화면과 브라우저가 그린 화면이 달라 하이드레이션에 실패했습니다."
+    for code in ("418", "419", "421", "422", "423", "425")
+}
 
 
 def gh(*args, body=None):
@@ -203,6 +209,9 @@ def render(key, finding, previous, save_screenshot):
                 continue
             summary = ": ".join(part for part in (plain(error.get("type"), 80), plain(error.get("message"))) if part)
             lines.append(f"- 오류: `{summary or '내용 없음'}`")
+            react = REACT_ERROR.search(summary)
+            if react and react[1] in REACT_ERRORS:
+                lines.append(f"  - 뜻: {REACT_ERRORS[react[1]]}")
             where, function = plain(error.get("location"), 200), plain(error.get("function"), 120)
             if where:
                 lines.append(f"  - 위치: `{where}`" + (f" (`{function}`)" if function else ""))

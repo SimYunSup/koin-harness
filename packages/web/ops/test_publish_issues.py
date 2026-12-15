@@ -80,6 +80,11 @@ class IssueEvidenceTest(unittest.TestCase):
         self.assertEqual(title, '[Stage 탐색] /auth/findpw/:page: 처리되지 않은 스크립트 오류가 발생합니다')
         self.assertIn("- 오류: `TypeError: Cannot read properties of undefined (reading 'id') at x`", body)
         self.assertIn('  - 위치: `/assets/timetable-abc.js:1:2345` (`Timetable`)', body)
+        self.assertNotIn('- 뜻:', body)
+        self.candidate['errors'] = [{'type': 'Error', 'message': 'Minified React error #418; visit https://react.dev/errors/418'}]
+        (key, finding), = self.findings().items()
+        _, body = PUBLISH['render'](key, finding, None, lambda *_: None)
+        self.assertIn('  - 뜻: 서버가 그린 화면과 브라우저가 그린 화면이 달라 하이드레이션에 실패했습니다.', body)
         self.assertIn('[/auth/findpw/계정인증](https://stage.koreatech.in/auth/findpw/%EA%B3%84%EC%A0%95%EC%9D%B8%EC%A6%9D)', body)
         self.candidate['entry'] = '/auth/findpw/x)(y'
         self.assertEqual(self.findings(), {})
