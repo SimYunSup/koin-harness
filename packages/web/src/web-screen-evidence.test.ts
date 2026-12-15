@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { classifyVisit, normalizedScreenRun, parentIdentity, validateScreenRun } from './web-screen-evidence.mjs';
+import { classifyVisit, normalizedScreenRun, parentIdentity, validateScreenRun } from './web-screen-evidence.ts';
 
 const origin = 'http://localhost:3000';
 const identity = {
@@ -191,7 +191,7 @@ async function withStageInputs(t, enabled) {
     });
     process.env[key] = value;
   }
-  return import(`./web-screen-auth.mjs?test-credentials=${enabled}`);
+  return import(`./web-screen-auth.ts?test-credentials=${enabled}`);
 }
 const waitFor = async (_, probe) => assert.ok(await probe());
 

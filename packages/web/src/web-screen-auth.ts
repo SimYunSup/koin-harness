@@ -1,6 +1,6 @@
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { DEPLOYED_STAGE, LOGIN_HEADER, LOGIN_PATH, REAUTH_PATH } from './web-explore-policy.mjs';
+import { DEPLOYED_STAGE, LOGIN_HEADER, LOGIN_PATH, REAUTH_PATH } from './web-explore-policy.ts';
 
 // Verify the actual Worker binding before any credential-bearing request. Keep the
 // app's real gateway, transport, credential checks and session cookies unchanged.

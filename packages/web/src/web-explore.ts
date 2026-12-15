@@ -1,14 +1,14 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { openBrowserSession } from './web-explore-browser.mjs';
-import { createPlanner, DEPLOYED_STAGE, plannerView, validateDecision } from './web-explore-policy.mjs';
-import { signInDeployedStage, stageConfig, stagePreflight } from './web-screen-auth.mjs';
-import { beginScreenRun, verifyRevisions } from './web-screen-evidence.mjs';
-import { killTree, startServer, waitFor, waitForServer } from './web-scenario.mjs';
+import { openBrowserSession } from './web-explore-browser.ts';
+import { createPlanner, DEPLOYED_STAGE, plannerView, validateDecision } from './web-explore-policy.ts';
+import { signInDeployedStage, stageConfig, stagePreflight } from './web-screen-auth.ts';
+import { beginScreenRun, verifyRevisions } from './web-screen-evidence.ts';
+import { killTree, startServer, waitFor, waitForServer } from './web-scenario.ts';
 
 const ORIGIN = 'http://localhost:3000';
 const MAX_STEPS = 800;
@@ -21,7 +21,7 @@ const MAX_CONSECUTIVE_REJECTIONS = 4;
 const MEMORY_RUNS = 60;
 const REPORT_LIMIT = 2 * 1024 * 1024;
 const USAGE =
-  'Usage: web-explore.mjs --checkout DIR --out GIT_IGNORED_DIR [--access anonymous|authenticated] [--viewport desktop|mobile] [--steps N<=800] [--all-screens [--steps-per-entry N<=20] [--screen CATALOG_PATH]...] [--deployed-stage]';
+  'Usage: web-explore.ts --checkout DIR --out GIT_IGNORED_DIR [--access anonymous|authenticated] [--viewport desktop|mobile] [--steps N<=800] [--all-screens [--steps-per-entry N<=20] [--screen CATALOG_PATH]...] [--deployed-stage]';
 const SAFE_ROUTE_PARTS = new Set(
   '404 add applicants apply articles auth benefitstore bus cafeteria callvan campusinfo category chat city clubs course create department edit email event events express findid findpw found graduation info language list lost lost-item modify modifyinfo my-applications my-created-posts new notification notifications participants phone policy privacy profile recruitment report result review reviews room route school search setting shop shops shuttle store team timetable webview'.split(
     ' ',

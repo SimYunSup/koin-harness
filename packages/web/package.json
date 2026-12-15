@@ -4,9 +4,14 @@
   "description": "Stage 웹 탐색과 웹 화면 검증",
   "type": "module",
   "scripts": {
-    "test": "node --test src/*.test.mjs && python3 -m unittest discover -s ops -p 'test_*.py'"
+    "typecheck": "tsc --noEmit",
+    "test": "tsc --noEmit && bun test src && python3 -m unittest discover -s ops -p 'test_*.py'"
   },
   "dependencies": {
     "@koin-harness/workflow": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "6.0.3"
   }
 }

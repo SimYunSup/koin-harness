@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { screenChildEnv } from './web-screen-auth.mjs';
+import { screenChildEnv } from './web-screen-auth.ts';
 
 test('browser and dev server receive runtime settings, not ambient tokens or injected runtime options', () => {
   const env = screenChildEnv({

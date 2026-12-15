@@ -4,8 +4,8 @@ import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { INVENTORY, validateInventory } from './web-suite.mjs';
-import { beginScreenRun, classifyVisit, normalizedScreenRun, verifyRevisions } from './web-screen-evidence.mjs';
+import { INVENTORY, validateInventory } from './web-suite.ts';
+import { beginScreenRun, classifyVisit, normalizedScreenRun, verifyRevisions } from './web-screen-evidence.ts';
 import {
   authenticated,
   openProfile,
@@ -13,7 +13,7 @@ import {
   stageConfig,
   stagePreflight,
   targetClip,
-} from './web-screen-auth.mjs';
+} from './web-screen-auth.ts';
 
 const CHROME = {
   darwin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -837,7 +837,7 @@ async function screensSweep(context, screens, entries, meta) {
   };
 }
 
-const USAGE = `Usage: web-scenario.mjs --checkout DIR --scenario NAME --out DIR [--port N] [--parent-run PATH]
+const USAGE = `Usage: web-scenario.ts --checkout DIR --scenario NAME --out DIR [--port N] [--parent-run PATH] [--node ABSOLUTE_NODE]
   NAME: ${Object.keys(SCENARIOS).join(' | ')}
         screen:<id>                           one screen of screens/web.json
         screens --ids a,b,c | --all-public | --all   several screens with a single dev server
@@ -902,10 +902,11 @@ async function screenResult(outDir, id) {
   }
 }
 
-export async function startServer(webDir, port, config, { loginToken } = {}) {
+// The app under test runs on Node (its own toolchain), whatever runtime runs this harness.
+export async function startServer(webDir, port, config, { loginToken, node = 'node' } = {}) {
   const vite = path.join(webDir, 'node_modules', 'vite', 'bin', 'vite.js');
   const server = spawn(
-    process.execPath,
+    node,
     [vite, '--port', String(port), '--strictPort', ...(config ? ['--config', config] : [])],
     {
       cwd: webDir,
@@ -991,9 +992,11 @@ async function main() {
       'all-public': { type: 'boolean' },
       all: { type: 'boolean' },
       'parent-run': { type: 'string' },
+      node: { type: 'string' },
     },
   });
   if (!values.checkout || !values.out || !values.scenario) fail(USAGE);
+  if (values.node !== undefined && !path.isAbsolute(values.node)) fail('--node must be an absolute path');
   const port = Number(values.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) fail(`Invalid --port: ${values.port}`);
   const checkout = path.resolve(values.checkout);
@@ -1048,7 +1051,7 @@ async function main() {
         configDir = await mkdtemp(path.join(runtimeDir, 'stage-harness-'));
         config = await stageConfig(configDir, webDir);
       }
-      server = await startServer(webDir, port, config);
+      server = await startServer(webDir, port, config, { node: values.node });
       await waitForServer(server, origin);
       const debugPort = await freePort();
       chrome = await startChrome(profileDir, debugPort);

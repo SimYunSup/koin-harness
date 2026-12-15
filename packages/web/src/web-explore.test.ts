@@ -15,8 +15,8 @@ import {
   loginOnlyViews,
   screenEntries,
   stageRelease,
-} from './web-explore.mjs';
-import { guardPage, openBrowserSession, sentryError } from './web-explore-browser.mjs';
+} from './web-explore.ts';
+import { guardPage, openBrowserSession, sentryError } from './web-explore-browser.ts';
 import {
   createPlanner,
   DEPLOYED_STAGE,
@@ -24,7 +24,7 @@ import {
   LOGIN_PATH,
   REAUTH_PATH,
   requestDisposition,
-} from './web-explore-policy.mjs';
+} from './web-explore-policy.ts';
 
 const ORIGIN = 'http://localhost:3000';
 const HIDDEN = 'private-fixture-identity';

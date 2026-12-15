@@ -15,8 +15,8 @@
     "development:visual": "node packages/workflow/src/visual-diff.mjs",
     "development:matrix": "node packages/workflow/src/verify-matrix.mjs",
     "development:feedback": "node packages/workflow/src/feedback.mjs",
-    "development:web": "node packages/web/src/web-suite.mjs",
-    "development:explore": "node packages/web/src/web-explore.mjs",
+    "development:web": "bun packages/web/src/web-suite.ts",
+    "development:explore": "bun packages/web/src/web-explore.ts",
     "development:android": "node packages/mobile/src/android-suite.mjs"
   },
   "devDependencies": {

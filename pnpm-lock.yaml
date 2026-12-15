@@ -173,6 +173,14 @@ importers:
         specifier: 1.95.0
         version: 1.95.0
 
+  packages/autofix: {}
+
+  packages/mobile:
+    dependencies:
+      '@koin-harness/workflow':
+        specifier: workspace:*
+        version: link:../workflow
+
   packages/pr-review-bot:
     devDependencies:
       '@types/node':
@@ -182,19 +190,18 @@ importers:
         specifier: 6.0.3
         version: 6.0.3
 
-  packages/autofix: {}
-
-  packages/mobile:
-    dependencies:
-      '@koin-harness/workflow':
-        specifier: workspace:*
-        version: link:../workflow
-
   packages/web:
     dependencies:
       '@koin-harness/workflow':
         specifier: workspace:*
         version: link:../workflow
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.1
+        version: 24.10.1
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
 
   packages/workflow: {}
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { validateTask } from '@koin-harness/workflow/model';
-import { buildSuite, INVENTORY, validateInventory } from './web-suite.mjs';
+import { buildSuite, INVENTORY, validateInventory } from './web-suite.ts';
 
 const SHA = 'a'.repeat(40);
 const SCREENS = [
@@ -18,7 +18,7 @@ const suite = (overrides = {}) =>
     sha: SHA,
     checkout: '/work/BCSD_united',
     reviewer: 'web-reviewer',
-    script: '/harness/web-scenario.mjs',
+    script: '/harness/web-scenario.ts',
     ...overrides,
   });
 
@@ -48,7 +48,7 @@ test('the profile builds, sweeps every screen once, and attributes the result pe
   );
   assert.deepEqual(profile.steps[0].command, ['corepack', 'pnpm', '--filter', '@koin/web', 'typecheck']);
   const sweep = profile.steps[1].command;
-  assert.deepEqual(sweep.slice(0, 2), ['node', '/harness/web-scenario.mjs']);
+  assert.deepEqual(sweep.slice(0, 2), ['bun', '/harness/web-scenario.ts']);
   assert.equal(sweep[sweep.indexOf('--scenario') + 1], 'screens');
   assert.ok(sweep.includes('--all'));
   for (const id of ['home', 'store-detail', 'not-found']) {
@@ -67,12 +67,16 @@ test('the profile builds, sweeps every screen once, and attributes the result pe
   assert.ok(!JSON.stringify(profile).includes('team-profile') && !JSON.stringify(profile).includes('order-home'));
 });
 
-test('--node pins the node binary and runs pnpm through its bundled corepack', () => {
+test('--node pins the app Node: pnpm runs through its bundled corepack and each scenario receives it', () => {
   const { profile } = suite({ node: '/opt/node/node' });
   assert.equal(profile.steps[0].command[0], '/opt/node/node');
   assert.match(profile.steps[0].command[1], /node_modules[\\/]corepack[\\/]dist[\\/]corepack\.js$/);
   assert.deepEqual(profile.steps[0].command.slice(2), ['pnpm', '--filter', '@koin/web', 'typecheck']);
-  assert.ok(profile.steps.slice(1).every(({ command }) => command[0] === '/opt/node/node'));
+  for (const { command } of profile.steps.slice(1)) {
+    assert.equal(command[0], 'bun', 'the harness itself runs on Bun');
+    assert.equal(command[command.indexOf('--node') + 1], '/opt/node/node');
+  }
+  assert.ok(!suite().profile.steps[1].command.includes('--node'));
 });
 
 test('inventories with bad ids, duplicate ids, placeholder paths, or unexplained disabled screens are refused', () => {

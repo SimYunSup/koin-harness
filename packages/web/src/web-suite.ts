@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // 웹 화면 목록(screens/web.json) 전체를 하니스 작업 파일과 프로필로 만든다.
 // - 공개 화면과 검증용 계정이 필요한 화면을 시나리오로 만든다. 로그인 리디렉션 검사는 따로 기록한다.
 // - 프로필은 개발 서버를 한 번만 띄우는 순회 단계 하나와, 그 결과(result.json)에서 화면별 통과 여부만 읽는 단계들로 이뤄진다.
@@ -13,7 +13,7 @@ const REPOSITORY = 'BCSDLab/BCSD_united';
 const ACCESS = ['public', 'authenticated', 'login', 'disabled'];
 const OUT = 'apps/web/.wrangler/harness/screens';
 const usage =
-  'Usage: web-suite.mjs --sha FULL_SHA --checkout ABSOLUTE_DIR --reviewer NAME --work DIR [--node ABSOLUTE_NODE]';
+  'Usage: web-suite.ts --sha FULL_SHA --checkout ABSOLUTE_DIR --reviewer NAME --work DIR [--node ABSOLUTE_NODE]';
 
 function requireValue(condition, message) {
   if (!condition) throw new Error(message);
@@ -70,14 +70,16 @@ export function buildSuite({ screens, sha, checkout, reviewer, node, script }) {
     ['public', 'authenticated'].includes(access),
   );
   requireValue(targetScreens.length > 0, 'Inventory has no target screen');
+  // The harness runs on Bun; `node` only pins the Node that runs the app under test (pnpm, vite).
   const scenario = (name, extra = []) => [
-    node ?? 'node',
+    'bun',
     script,
     '--checkout',
     checkout,
     '--scenario',
     name,
     ...extra,
+    ...(node ? ['--node', node] : []),
     '--out',
     OUT,
   ];
@@ -148,7 +150,7 @@ async function main() {
     checkout: values.checkout,
     reviewer: values.reviewer,
     node: values.node,
-    script: fileURLToPath(new URL('./web-scenario.mjs', import.meta.url)),
+    script: fileURLToPath(new URL('./web-scenario.ts', import.meta.url)),
   });
   await mkdir(values.work, { recursive: true });
   await writeFile(path.join(values.work, 'web.task.json'), `${JSON.stringify(suite.task, null, 2)}\n`);
@@ -156,7 +158,7 @@ async function main() {
   console.log(`${suite.task.scenarios.length} screens: ${suite.task.scenarios.map(({ id }) => id).join(', ')}`);
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   main().catch((error) => {
     console.error(error.message);
     process.exitCode = 1;

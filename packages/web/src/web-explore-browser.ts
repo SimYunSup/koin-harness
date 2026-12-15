@@ -2,9 +2,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { connect, createPage, freePort, killChrome, startChrome, waitFor } from './web-scenario.mjs';
-import { LABELS, LOGIN_HEADER, LOGIN_PATH, REAUTH_PATH, requestDisposition } from './web-explore-policy.mjs';
-import { confirmStagePassword, passwordPromptExpression } from './web-screen-auth.mjs';
+import { connect, createPage, freePort, killChrome, startChrome, waitFor } from './web-scenario.ts';
+import { LABELS, LOGIN_HEADER, LOGIN_PATH, REAUTH_PATH, requestDisposition } from './web-explore-policy.ts';
+import { confirmStagePassword, passwordPromptExpression } from './web-screen-auth.ts';
 
 const VIEWPORTS = {
   desktop: { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false },

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { expectedBlocks, matchesBlocks, publicFailures } from './web-scenario.mjs';
+import { expectedBlocks, matchesBlocks, publicFailures } from './web-scenario.ts';
 
 test('a healthy home redirect cannot stand in for the requested screen', () => {
   const visit = {
