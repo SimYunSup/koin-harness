@@ -33,6 +33,7 @@ function fixture({
   visibility = 'public',
   expectedPrHead = head,
   changedBaseAt = 0,
+  verdict = modelResult.verdict,
   findings = modelResult.findings,
   reviews = [[], []],
   lateReviews = reviews,
@@ -41,6 +42,7 @@ function fixture({
   visibility?: string;
   expectedPrHead?: string;
   changedBaseAt?: number;
+  verdict?: string;
   findings?: unknown[];
   reviews?: unknown[][];
   lateReviews?: unknown[][];
@@ -101,7 +103,7 @@ function fixture({
       assert.ok(input?.startsWith('@'));
       inputFile = input.slice(1);
       assert.ok((await readFile(inputFile, 'utf8')).endsWith(`DIFF\n${patch}`));
-      return JSON.stringify({ ...modelResult, findings });
+      return JSON.stringify({ ...modelResult, verdict, findings });
     },
   };
   return { io, posts, counts: () => ({ diffReads, modelCalls }), inputFile: () => inputFile };
@@ -145,7 +147,22 @@ test('rejects malformed, non-added and duplicate anchors, and cleans the model i
   }
 });
 
-test('posts only a COMMENT review pinned to the verified head', async () => {
+test('a clean review approves the verified head; an inconclusive one posts nothing', async () => {
+  const clean = fixture({ verdict: 'clean', findings: [] });
+  assert.equal((await review(options, clean.io))?.url, url);
+  assert.deepEqual(clean.posts, [
+    {
+      commit_id: head,
+      event: 'APPROVE',
+      body: '<!-- pr-review-bot family=sol model=openai-codex/gpt-6.10-sol -->\n### 변경 요약\n새로운 값을 추가합니다.\n\n검토한 변경에서 수정이 필요한 문제를 발견하지 못했습니다.',
+    },
+  ]);
+  const inconclusive = fixture({ verdict: 'inconclusive', findings: [] });
+  assert.equal((await review(options, inconclusive.io))?.url, undefined);
+  assert.deepEqual(inconclusive.posts, []);
+});
+
+test('findings are posted as a COMMENT review pinned to the verified head', async () => {
   const f = fixture();
   const result = await review(options, f.io);
   assert.equal(result?.url, url);

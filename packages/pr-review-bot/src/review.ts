@@ -275,7 +275,8 @@ export async function review(options: ReviewOptions, io: ReviewIO): Promise<Revi
     if (!result.inline.length) body += '\n\n검토한 변경에서 수정이 필요한 문제를 발견하지 못했습니다.';
     const payload = {
       commit_id: head,
-      event: 'COMMENT',
+      // 지적이 없으면 승인하고, 있으면 댓글로 남긴다. 판단은 모델의 문장이 아니라 검증된 verdict로만 정한다.
+      event: result.verdict === 'clean' ? 'APPROVE' : 'COMMENT',
       body,
       ...(result.inline.length ? { comments: result.inline } : {}),
     };
