@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { validateTask } from '@koin-harness/workflow/model';
 import { buildSuite, INVENTORY, validateInventory } from './web-suite.ts';
+import type { SuiteOptions } from './web-suite.ts';
 
 const SHA = 'a'.repeat(40);
 const SCREENS = [
@@ -12,7 +13,7 @@ const SCREENS = [
   { id: 'team-profile', route: 'team.profile.index.tsx', path: '/team/profile', access: 'login' },
   { id: 'order-home', route: 'order.index.tsx', path: '/order', access: 'disabled', reason: 'order is off' },
 ];
-const suite = (overrides = {}) =>
+const suite = (overrides: Partial<SuiteOptions> = {}) =>
   buildSuite({
     screens: SCREENS,
     sha: SHA,
@@ -105,6 +106,7 @@ test('the bundled inventory is valid and names each route file once', async () =
 test('authenticated mobile targets retain a mandatory scenario and separate desktop guard evidence', async () => {
   const screens = validateInventory(JSON.parse(await readFile(INVENTORY, 'utf8')));
   const callvan = screens.find((screen) => screen.id === 'callvan-postid-report-userid');
+  assert.ok(callvan);
   assert.equal(callvan.access, 'authenticated');
   assert.equal(callvan.desktopGuard, '/');
   assert.equal(callvan.path, '/callvan/:postId/report/:userId');

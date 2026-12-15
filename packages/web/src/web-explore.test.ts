@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { test } from 'node:test';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -16,7 +17,9 @@ import {
   screenEntries,
   stageRelease,
 } from './web-explore.ts';
+import type { ExploreOptions, ExploreSession, ViewState } from './web-explore.ts';
 import { guardPage, openBrowserSession, sentryError } from './web-explore-browser.ts';
+import type { CdpEvents, CdpSession, ControlRow, PageState, RequestCounters } from './web-explore-browser.ts';
 import {
   createPlanner,
   DEPLOYED_STAGE,
@@ -25,22 +28,40 @@ import {
   REAUTH_PATH,
   requestDisposition,
 } from './web-explore-policy.ts';
+import type {
+  PlannerAction,
+  PlannerDecision,
+  PlannerRequest,
+  PlannerView,
+  RequestPolicy,
+} from './web-explore-policy.ts';
+
+type Paused = CdpEvents['Fetch.requestPaused'];
 
 const ORIGIN = 'http://localhost:3000';
 const HIDDEN = 'private-fixture-identity';
-const ZERO = { mutation: 0, navigation: 0, external: 0, failedRead: 0, background: 0, reportedError: 0 };
-const observation = (pathname, options) => ({
-  href: `${ORIGIN}${pathname}`,
-  controls: [],
-  surfaces: [],
-  capabilities: [],
-  renderedError: false,
-  overflow: false,
-  shownDialog: false,
-  scrollTop: 0,
-  ...options,
-});
-const control = (intent, href = null) => ({
+const ZERO: RequestCounters = {
+  mutation: 0,
+  navigation: 0,
+  external: 0,
+  failedRead: 0,
+  background: 0,
+  reportedError: 0,
+};
+// A fixture page: only the fields the explorer reads are filled in.
+const observation = (pathname: string, options?: Partial<PageState>) =>
+  ({
+    href: `${ORIGIN}${pathname}`,
+    controls: [],
+    surfaces: [],
+    capabilities: [],
+    renderedError: false,
+    overflow: false,
+    shownDialog: false,
+    scrollTop: 0,
+    ...options,
+  }) as PageState;
+const control = (intent: string, href: string | null = null): ControlRow => ({
   index: 0,
   intent,
   href,
@@ -49,9 +70,9 @@ const control = (intent, href = null) => ({
   state: 'default',
   expectation: href ? 'navigation' : 'none',
 });
-const choose = (view, intent) => ({
+const choose = (view: { controls: { intent: string; id?: number }[] }, intent: string): PlannerDecision => ({
   action: 'click',
-  control: view.controls.find((candidate) => candidate.intent === intent).id,
+  control: view.controls.find((candidate) => candidate.intent === intent)!.id!,
   goal: 'navigate',
 });
 
@@ -59,11 +80,12 @@ const choose = (view, intent) => ({
 // and every signature the oracle emits keeps a not-defect control so it cannot drift toward over-reporting.
 test('the finding oracle agrees with every human-labeled observation', async () => {
   const { cases } = JSON.parse(await readFile(new URL('./evals/web-explore-oracle.json', import.meta.url), 'utf8'));
-  const state = (fields) => {
+  const state = (fields: Partial<PageState> & { href: string }): ViewState => {
     const href = `${ORIGIN}${fields.href}`;
     return { ...observation(fields.href, fields), href, view: new URL(href).pathname };
   };
-  const control = (fields) => fields && { index: 0, href: null, state: 'default', ...fields };
+  const control = (fields: Partial<ControlRow>) =>
+    fields && ({ index: 0, href: null, state: 'default', ...fields } as ControlRow);
   const ids = new Set();
   const defects = new Set();
   const controls = new Set();
@@ -107,10 +129,10 @@ test('the finding oracle agrees with every human-labeled observation', async () 
 });
 
 function fixture({ fixedOnReplay = false, mutation = false, startup = ZERO } = {}) {
-  const opened = [];
-  const closed = [];
-  const captured = [];
-  const decisions = [];
+  const opened: [PlannerAction, string | undefined][][] = [];
+  const closed: number[] = [];
+  const captured: string[] = [];
+  const decisions: PlannerView[] = [];
   async function openSession() {
     const id = opened.push([]);
     let current = 0;
@@ -142,9 +164,10 @@ function fixture({ fixedOnReplay = false, mutation = false, startup = ZERO } = {
       close: async () => {
         closed.push(id);
       },
-    };
+      // No `goto`: this fixture is never swept.
+    } as ExploreSession;
   }
-  async function planner(view) {
+  async function planner(view: PlannerView): Promise<PlannerDecision> {
     assert.doesNotMatch(JSON.stringify(view), /private-fixture-identity|localhost|https?:/);
     decisions.push(view);
     if (view.actions.includes('confirm-auth')) return { action: 'confirm-auth', control: 0, goal: 'navigate' };
@@ -157,7 +180,7 @@ function fixture({ fixedOnReplay = false, mutation = false, startup = ZERO } = {
     captured,
     openSession,
     planner,
-    capture: async (_session, name) => {
+    capture: async (_session: ExploreSession, name: string) => {
       captured.push(name);
     },
   };
@@ -216,7 +239,7 @@ test('corrected replay stays suspected; a blocked step is withheld evidence, not
   const blocked = fixture({ mutation: true });
   const result = await explore(blocked);
   assert.equal(result.termination, 'no-controls');
-  assert.deepEqual(result.trace.at(-1).blocked, { mutation: 1 });
+  assert.deepEqual(result.trace.at(-1)?.blocked, { mutation: 1 });
   assert.deepEqual(result.candidates, []);
   assert.equal(blocked.opened.length, 1);
   assert.deepEqual(blocked.captured, []);
@@ -233,7 +256,7 @@ test('deployed startup blocks stay counted without suppressing post-click blocks
   const blocked = fixture({ startup, mutation: true });
   const afterClick = await explore({ ...blocked, deployed: true });
   assert.deepEqual(afterClick.candidates, [], 'a post-click block cannot substantiate a finding');
-  assert.deepEqual(afterClick.trace.at(-1).blocked, { mutation: 1 });
+  assert.deepEqual(afterClick.trace.at(-1)?.blocked, { mutation: 1 });
   assert.equal((await explore(fixture({ startup }))).termination, 'policy-blocked');
   const broken = fixture({ startup: { ...startup, failedRead: 1 } });
   assert.equal((await explore({ ...broken, deployed: true })).termination, 'read-failed');
@@ -295,15 +318,15 @@ test('all-screens mode reads every enabled concrete screen; signed-in screens le
 });
 
 test('all-screens mode visits each screen, survives a broken one, and replays a finding from its screen', async () => {
-  const pages = {
+  const pages: Record<string, PageState | null> = {
     '/': observation('/'),
     '/broken': null,
     '/wide': observation('/wide', { overflow: true }),
     '/plain': observation('/plain'),
   };
-  const opened = [];
+  const opened: string[] = [];
   let gotos = 0;
-  const openSession = async (entry) => {
+  const openSession = async (entry: string): Promise<ExploreSession> => {
     opened.push(entry);
     if (pages[entry] === null) throw new Error('broken screen');
     let current = pages[entry];
@@ -329,7 +352,7 @@ test('all-screens mode visits each screen, survives a broken one, and replays a 
   });
   assert.equal(result.termination, 'entries-complete');
   assert.deepEqual(
-    result.coverage.map(({ entry, outcome }) => [entry, outcome]),
+    result.coverage?.map(({ entry, outcome }) => [entry, outcome]),
     [
       ['/', 'no-controls'],
       ['/broken', 'unavailable'],
@@ -346,12 +369,12 @@ test('all-screens mode visits each screen, survives a broken one, and replays a 
 });
 
 test('an uncaught error the app reports while a screen loads is a finding confirmed on a fresh browser', async () => {
-  const opened = [];
-  const openSession = async (entry) => {
+  const opened: string[] = [];
+  const openSession = async (entry: string): Promise<ExploreSession> => {
     opened.push(entry);
     let counters = { ...ZERO };
     let current = observation(entry);
-    const load = (next) => {
+    const load = (next: string) => {
       current = observation(next);
       if (next === '/timetable') counters = { ...counters, reportedError: counters.reportedError + 1 };
     };
@@ -417,10 +440,10 @@ test('a blocked Sentry envelope names the error, its innermost app frame and rou
 });
 
 test('a screen that never settles after a step ends only that screen; the sweep continues', async () => {
-  const stuck = observation('/stuck', { controls: [{ ...control('open-menu'), id: 1 }] });
-  const pages = { '/stuck': stuck, '/plain': observation('/plain') };
-  const opened = [];
-  const openSession = async (entry) => {
+  const stuck = observation('/stuck', { controls: [{ ...control('open-menu'), id: 1 } as ControlRow] });
+  const pages: Record<string, PageState> = { '/stuck': stuck, '/plain': observation('/plain') };
+  const opened: string[] = [];
+  const openSession = async (entry: string): Promise<ExploreSession> => {
     opened.push(entry);
     let current = pages[entry];
     let acted = false;
@@ -450,7 +473,7 @@ test('a screen that never settles after a step ends only that screen; the sweep 
   });
   assert.equal(result.termination, 'entries-complete');
   assert.deepEqual(
-    result.coverage.map(({ entry, outcome, reason }) => [entry, outcome, reason]),
+    result.coverage?.map(({ entry, outcome, reason }) => [entry, outcome, reason]),
     [
       ['/stuck', 'unavailable', 'Timed out after 10000ms waiting for settled exploration UI'],
       ['/plain', 'no-controls', undefined],
@@ -483,9 +506,9 @@ test('the catalog marks club create/edit screens login-only and never a public s
 
 test('an anonymous visit that renders a login-only screen is replayed as anonymous-protected-screen', async () => {
   const protectedViews = await loginOnlyViews();
-  const login = (path) =>
+  const login = (path: string) =>
     observation(`/auth?redirect=${encodeURIComponent(path)}`, { capabilities: ['login-form'], surfaces: ['login'] });
-  const pages = (guarded) => ({
+  const pages = (guarded: boolean): Record<string, PageState> => ({
     '/clubs': observation('/clubs', { controls: [control('newClub', `${ORIGIN}/clubs/new`)] }),
     // The edit form also overflows; the missing guard is reported, not its symptom.
     '/clubs/edit/39': guarded ? login('/clubs/edit/39') : observation('/clubs/edit/39', { overflow: true }),
@@ -498,9 +521,9 @@ test('an anonymous visit that renders a login-only screen is replayed as anonymo
     '/team/profile': login('/team/profile'),
   });
   // The first session explores; every later one is a replay, optionally against a fixed (guarded) app.
-  const sessions = (replaysGuarded) => {
+  const sessions = (replaysGuarded: boolean) => {
     let opened = 0;
-    return async (entry) => {
+    return async (entry: string): Promise<ExploreSession> => {
       const table = pages(opened++ > 0 && replaysGuarded);
       let current = table[entry];
       return {
@@ -512,7 +535,7 @@ test('an anonymous visit that renders a login-only screen is replayed as anonymo
         },
         async perform(action, target) {
           assert.equal(action, 'click');
-          current = table[new URL(target.href).pathname];
+          current = table[new URL(target?.href ?? '').pathname];
           return true;
         },
         close: async () => {},
@@ -520,7 +543,7 @@ test('an anonymous visit that renders a login-only screen is replayed as anonymo
     };
   };
   const entries = ['/clubs', '/clubs/edit/39', '/clubs/recruitment/edit/39', '/clubs/39', '/store/11', '/team/profile'];
-  const run = (openSession, views = protectedViews) =>
+  const run = (openSession: ExploreOptions['openSession'], views: ReadonlySet<string> | null = protectedViews) =>
     explore({
       openSession,
       planner: async (view) => choose(view, 'newClub'),
@@ -559,7 +582,7 @@ test('missing login guards never use up the candidate budget of a sweep', async 
   const pages = Object.fromEntries(
     [...guarded, '/wide'].map((entry) => [entry, observation(entry, { overflow: entry === '/wide' })]),
   );
-  const openSession = async (entry) => {
+  const openSession = async (entry: string): Promise<ExploreSession> => {
     let current = pages[entry];
     return {
       initialCounters: ZERO,
@@ -582,18 +605,18 @@ test('missing login guards never use up the candidate budget of a sweep', async 
   });
   assert.equal(result.termination, 'entries-complete');
   assert.equal(result.candidates.length, 7);
-  assert.equal(result.candidates.at(-1).signature, 'horizontal-page-overflow');
+  assert.equal(result.candidates.at(-1)?.signature, 'horizontal-page-overflow');
 });
 
 test('a scheduled sweep avoids open-issue routes everywhere but skips covered screens only as entries', async () => {
-  const opened = [];
-  const offered = [];
+  const opened: string[] = [];
+  const offered: string[][] = [];
   const result = await explore({
     entries: ['/room', '/cafeteria', '/articles'],
     stepsPerEntry: 1,
     skipRoutes: new Map([['/room', 'open-issue']]),
     coveredRoutes: new Set(['/cafeteria']),
-    async openSession(entry) {
+    async openSession(entry: string) {
       opened.push(entry);
       let path = entry;
       return {
@@ -633,7 +656,7 @@ test('a scheduled sweep avoids open-issue routes everywhere but skips covered sc
     [['/articles', '/cafeteria']],
   );
   assert.deepEqual(
-    result.coverage.map(({ outcome }) => outcome),
+    result.coverage?.map(({ outcome }) => outcome),
     ['open-issue', 'already-covered', 'step-budget'],
   );
 });
@@ -643,7 +666,7 @@ test('a scheduled sweep avoids open-issue routes everywhere but skips covered sc
   test('a sweep resumes on the origin after implicit navigation to an open-issue route', async () => {
     const entry = '/articles';
     const controls = [control('more'), { ...control('notice'), index: 1 }];
-    const visits = [];
+    const visits: string[] = [];
     const result = await explore({
       entries: [entry, '/room'],
       skipRoutes: new Map([['/room', exclusion]]),
@@ -658,7 +681,7 @@ test('a scheduled sweep avoids open-issue routes everywhere but skips covered sc
             return observation(path, path === entry ? { controls } : { overflow: path === '/room' });
           },
           async perform(_, clicked) {
-            path = clicked.intent === 'more' ? '/room' : '/bus';
+            path = clicked?.intent === 'more' ? '/room' : '/bus';
             return true;
           },
           async goto(target) {
@@ -686,7 +709,7 @@ test('a scheduled sweep avoids open-issue routes everywhere but skips covered sc
       ],
     );
     assert.deepEqual(
-      result.coverage.map(({ entry, steps, outcome }) => [entry, steps, outcome]),
+      result.coverage?.map(({ entry, steps, outcome }) => [entry, steps, outcome]),
       [
         ['/articles', 2, 'step-budget'],
         ['/room', 0, exclusion],
@@ -700,7 +723,7 @@ test('only matching Stage build, mode, viewport, access and entry budget can res
   const dir = await mkdtemp(path.join(os.tmpdir(), 'web-explore-resume-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const scope = { appSha: 'a'.repeat(40), viewport: 'desktop', stepsPerEntry: 6 };
-  for (const [name, entry, overrides] of [
+  for (const [name, entry, overrides] of <[string, string, object][]>[
     ['match', '/articles', {}],
     ['same-noop', '/shop', { coverage: [] }],
     ['old', '/room', { appSha: 'b'.repeat(40) }],
@@ -736,7 +759,7 @@ test('a sweep resumes only the latest cycle and starts a new one once every scre
   const dir = await mkdtemp(path.join(os.tmpdir(), 'web-explore-cycle-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const scope = { appSha: 'a'.repeat(40), viewport: 'desktop', stepsPerEntry: 6 };
-  for (const [name, sweepCycle, coveredEntries] of [
+  for (const [name, sweepCycle, coveredEntries] of <[string, number | undefined, string[]][]>[
     ['first', undefined, ['/articles', '/shop', '/room']],
     ['second', 1, ['/shop', '/auth/findpw/계정인증', '/department/ACADEMIC']],
   ]) {
@@ -769,7 +792,7 @@ test('a sweep resumes only the latest cycle and starts a new one once every scre
 });
 
 test('exclusions, interrupted runs and partial step budgets do not count as attempted coverage', () => {
-  const coverage = [
+  const coverage = (<[string, string, number][]>[
     ['/room', 'open-issue', 0],
     ['/bus', 'unavailable', 0],
     ['/shop', 'step-budget', 2],
@@ -777,7 +800,7 @@ test('exclusions, interrupted runs and partial step budgets do not count as atte
     ['/timetable', 'step-budget', 6],
     ['/articles', 'no-controls', 0],
     ['/clubs', 'planner-stopped', 5],
-  ].map(([entry, outcome, steps]) => ({ entry, outcome, steps }));
+  ]).map(([entry, outcome, steps]) => ({ entry, outcome, steps }));
   // An unavailable screen was attempted; it is retried in the next cycle instead of every run.
   assert.deepEqual(completedSweepEntries(['/cafeteria'], coverage, 6), [
     '/cafeteria',
@@ -798,7 +821,7 @@ test('Stage release is accepted only from healthy preview metadata with a full c
   web.listen(0, '127.0.0.1');
   await once(web, 'listening');
   t.after(() => web.close());
-  const origin = `http://127.0.0.1:${web.address().port}`;
+  const origin = `http://127.0.0.1:${(web.address() as AddressInfo).port}`;
   const signal = new AbortController().signal;
   assert.equal(await stageRelease(origin, signal), release);
   body.release = 'unknown';
@@ -810,7 +833,7 @@ test('Stage release is accepted only from healthy preview metadata with a full c
 test('earlier runs steer the planner toward untried controls and the least-used entry', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'web-explore-memory-'));
   try {
-    const row = (from, intent, to) => ({
+    const row = (from: string, intent: string, to: string) => ({
       action: 'click',
       intent,
       control: { intent, role: 'link', region: 'content' },
@@ -876,7 +899,10 @@ test('planner cannot invent a selector, unavailable target, or text entry action
     { action: 'type', control: 1, goal: 'inspect', text: HIDDEN },
   ]) {
     const input = fixture();
-    await assert.rejects(explore({ ...input, planner: async () => decision }), /Invalid planner decision/);
+    await assert.rejects(
+      explore({ ...input, planner: async () => decision as PlannerDecision }),
+      /Invalid planner decision/,
+    );
     assert.deepEqual(input.opened, [[]]);
     assert.deepEqual(input.closed, [1]);
   }
@@ -884,7 +910,7 @@ test('planner cannot invent a selector, unavailable target, or text entry action
 
 test('OMP receives an explicit model and only a bounded structured decision request', async () => {
   const input = fixture();
-  const requests = [];
+  const requests: PlannerRequest[] = [];
   const model = 'openai-codex/fixture-model';
   const liveShapePlanner = createPlanner({
     model,
@@ -906,12 +932,12 @@ test('OMP receives an explicit model and only a bounded structured decision requ
   assert.doesNotMatch(JSON.stringify(requests), /private-fixture-identity|localhost/);
   assert.throws(() => createPlanner({ model: '@smol' }), /explicit provider\/model/);
   const otherModel = createPlanner({ model, request: async () => ({ status: 'completed', model: 'other/model' }) });
-  await assert.rejects(otherModel({}), /did not supply a decision/);
+  await assert.rejects(otherModel({} as PlannerView), /did not supply a decision/);
 });
 
 test('deployed Stage permits its own HTTPS reads and only a harness-permitted login, never another origin', () => {
-  const context = { origin: DEPLOYED_STAGE, mainFrame: 'main', permittedPath: LOGIN_PATH };
-  const request = (url, method = 'GET', resourceType = 'Document', frameId = 'main', options = context) =>
+  const context: RequestPolicy = { origin: DEPLOYED_STAGE, mainFrame: 'main', permittedPath: LOGIN_PATH };
+  const request = (url: string, method = 'GET', resourceType = 'Document', frameId = 'main', options = context) =>
     requestDisposition({ request: { url, method }, resourceType, frameId }, options);
   assert.equal(request(`${DEPLOYED_STAGE}/cafeteria`), 'read');
   assert.equal(request('https://koreatech.in/cafeteria'), 'navigation');
@@ -931,9 +957,9 @@ test('deployed Stage permits its own HTTPS reads and only a harness-permitted lo
 });
 
 test('CDP intercepts redirected and mutating requests; only a one-shot trusted prompt gets the private nonce', async () => {
-  const handlers = new Map();
-  const commands = [];
-  const cdp = {
+  const handlers = new Map<string, (event: never) => void>();
+  const commands: [string, object | undefined][] = [];
+  const cdp: CdpSession = {
     on: (method, listener) => handlers.set(method, listener),
     send: async (method, params) => {
       commands.push([method, params]);
@@ -945,8 +971,8 @@ test('CDP intercepts redirected and mutating requests; only a one-shot trusted p
     loginToken: 'fixture-nonce',
     onFailure: assert.fail,
   });
-  const intercept = (requestId, url, method, resourceType = 'Fetch', frameId = 'main') =>
-    handlers.get('Fetch.requestPaused')({
+  const intercept = (requestId: string, url: string, method: string, resourceType = 'Fetch', frameId = 'main') =>
+    (handlers.get('Fetch.requestPaused') as (event: Paused) => void)({
       requestId,
       resourceType,
       frameId,
@@ -983,12 +1009,12 @@ test('CDP intercepts redirected and mutating requests; only a one-shot trusted p
 });
 
 test('a trusted UI click can release only its one approved bodyless fixture write', async () => {
-  const listeners = new Map(),
-    passed = [];
-  const cdp = {
+  const listeners = new Map<string, (event: never) => void>(),
+    passed: string[] = [];
+  const cdp: CdpSession = {
     on: (event, handler) => listeners.set(event, handler),
     async send(method, params) {
-      if (method === 'Fetch.continueRequest') passed.push(params.requestId);
+      if (method === 'Fetch.continueRequest') passed.push((params as { requestId: string }).requestId);
     },
   };
   const route = '/api/clubs/1/like';
@@ -999,13 +1025,13 @@ test('a trusted UI click can release only its one approved bodyless fixture writ
     fixtureWrites: [`PUT ${route}`],
     onFailure: assert.fail,
   });
-  const put = (requestId, url, options = {}) =>
-    listeners.get('Fetch.requestPaused')({
+  const put = (requestId: string, url: string, options: { frame?: string; body?: string } = {}) =>
+    (listeners.get('Fetch.requestPaused') as (event: Paused) => void)({
       requestId,
       resourceType: 'Fetch',
       frameId: options.frame || 'main',
       request: { url, method: 'PUT', postData: options.body },
-    });
+    } as Paused);
   put('before', ORIGIN + route);
   await guard.clickFixtureWrite('PUT', route, async () => {
     put('foreign', 'http://localhost:3001' + route);
@@ -1029,13 +1055,13 @@ test(
   { skip: !chrome, timeout: 65_000 },
   async (t) => {
     let mode = 'normal';
-    const received = [];
+    const received: [string | undefined, string | undefined][] = [];
     const web = createServer((request, response) => {
       received.push([request.method, request.url]);
       response.setHeader('content-type', 'text/html; charset=utf-8');
-      if (request.url.startsWith('/campus')) {
+      if (request.url?.startsWith('/campus')) {
         response.end('<!doctype html><main><h1>Cafeteria</h1><button aria-expanded="false">More</button></main>');
-      } else if (request.url.startsWith('/room')) {
+      } else if (request.url?.startsWith('/room')) {
         const destination = mode === 'wrong-search' ? '/articles' : '/room';
         response.end(`<!doctype html><main><h1>복덕방</h1>
           <input type="text" aria-label="건물명 검색">
@@ -1070,10 +1096,11 @@ test(
     web.listen(0, '127.0.0.1');
     await once(web, 'listening');
     t.after(() => new Promise((resolve) => web.close(resolve)));
-    const origin = `http://127.0.0.1:${web.address().port}`;
+    const origin = `http://127.0.0.1:${(web.address() as AddressInfo).port}`;
     const signal = AbortSignal.timeout(60_000);
-    const openSession = () =>
-      openBrowserSession({ origin, requireHydration: false, binary: path.resolve(chrome), signal });
+    // The test is skipped without WEB_EXPLORE_TEST_CHROME.
+    const binary = path.resolve(chrome ?? '');
+    const openSession = () => openBrowserSession({ origin, requireHydration: false, binary, signal });
     const explored = await explore({
       openSession,
       steps: 2,
@@ -1089,8 +1116,8 @@ test(
     });
     assert.equal(explored.status, 'reproduced', JSON.stringify(explored));
     assert.equal(explored.candidates[0].signature, 'announced-control-state-unchanged');
-    assert.equal(received.filter(([method, url]) => method === 'GET' && url.startsWith('/campus')).length, 2);
-    assert.ok(!received.some(([, url]) => ['/new-tab', '/save.bin'].includes(url)));
+    assert.equal(received.filter(([method, url]) => method === 'GET' && url?.startsWith('/campus')).length, 2);
+    assert.ok(!received.some(([, url]) => url === '/new-tab' || url === '/save.bin'));
 
     const screenshotDir = await mkdtemp(path.join(os.tmpdir(), 'web-explore-shots-'));
     t.after(() => rm(screenshotDir, { recursive: true, force: true }));
@@ -1105,7 +1132,7 @@ test(
             origin,
             entryPath: `/room?roomId=${HIDDEN}`,
             requireHydration: false,
-            binary: path.resolve(chrome),
+            binary,
             signal,
           }),
         steps: 1,
@@ -1120,7 +1147,7 @@ test(
         const [finding] = room.candidates;
         assert.equal(finding.signature, 'intent-destination-mismatch');
         assert.equal(finding.expected, 'search-field');
-        assert.equal(finding.reproduction.steps[0].control.intent, 'search');
+        assert.equal(finding.reproduction.steps[0].control?.intent, 'search');
         assert.equal(finding.reproduction.steps[0].to, '/articles');
         for (const image of [finding.observed, finding.repeated]) {
           assert.ok(image, 'both discovery and replay produce a screenshot');

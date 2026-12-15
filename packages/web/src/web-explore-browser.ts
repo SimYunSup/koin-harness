@@ -3,8 +3,143 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connect, createPage, freePort, killChrome, startChrome, waitFor } from './web-scenario.ts';
+import type { CdpClient, CdpConnection, ChromeProcess, Page, Point } from './web-scenario.ts';
 import { LABELS, LOGIN_HEADER, LOGIN_PATH, REAUTH_PATH, requestDisposition } from './web-explore-policy.ts';
+import type { PlannerAction, PolicyRequest } from './web-explore-policy.ts';
 import { confirmStagePassword, passwordPromptExpression } from './web-screen-auth.ts';
+
+export type Viewport = 'desktop' | 'mobile';
+
+/** What a blocked Sentry envelope said about one uncaught error. */
+export interface ErrorReport {
+  type?: string;
+  message?: string;
+  location?: string;
+  function?: string;
+  transaction?: string;
+}
+
+/** Requests the guard blocked or saw fail, by kind. */
+export interface RequestCounters {
+  mutation: number;
+  navigation: number;
+  external: number;
+  failedRead: number;
+  background: number;
+  reportedError: number;
+}
+
+/** One request-log line: a masked request shape and how often it occurred. */
+export interface RequestCount {
+  request: string;
+  count: number;
+}
+
+export type ControlRegion = 'dialog' | 'navigation' | 'footer' | 'content';
+export type ControlState = 'expanded' | 'collapsed' | 'selected' | 'unselected' | 'default';
+export type ControlExpectation = 'navigation' | 'expand' | 'collapse' | 'select' | 'dialog' | 'none';
+
+/** One explorable control as `inspectDom` reports it. */
+export interface ControlRow {
+  index: number;
+  role: string;
+  intent: string;
+  region: ControlRegion;
+  state: ControlState;
+  expectation: ControlExpectation;
+  href: string | null;
+}
+
+export type Capability = 'password-change-form' | 'search-field' | 'login-form' | 'login-prompt';
+
+/** What `inspectDom` reports for a settled page. */
+export interface DomState {
+  href: string;
+  controls: ControlRow[];
+  ready: boolean;
+  overflow: boolean;
+  renderedError: boolean;
+  notFound: boolean;
+  shownDialog: boolean;
+  capabilities: Capability[];
+  surfaces: string[];
+  canScrollUp: boolean;
+  canScrollDown: boolean;
+  scrollTop: number;
+  /** Probed only while the harness may still confirm the account password. */
+  authPrompt?: boolean;
+}
+
+/** The observed page state a session hands to exploration. */
+export interface PageState extends DomState {
+  canGoBack: boolean;
+}
+
+/** A control to find again on the page it was observed on. */
+interface ProbeTarget {
+  page: string;
+  control: ControlRow;
+}
+
+/** A click the session was asked for: a click always names a control, but the type cannot say so. */
+type RequestedTarget = Omit<ProbeTarget, 'control'> & { control: ControlRow | undefined };
+
+interface InspectOptions {
+  origin: string;
+  labels: [string, string][];
+  selector: string;
+  maxControls: number;
+  requireHydration: boolean;
+  target?: ProbeTarget;
+}
+
+/**
+ * The elements `SELECTOR` matches (links, buttons, inputs, summaries, role-bearing elements) seen
+ * through one shape. Each of these properties exists only on some of them and is read as such.
+ */
+interface ControlElement extends HTMLElement {
+  href: string;
+  target: string;
+  form: HTMLFormElement | null;
+  type: string;
+  checked: boolean;
+}
+
+/** CDP event payloads this file reads; only the fields it uses. */
+export type CdpEvents = {
+  'Fetch.requestPaused': PolicyRequest & {
+    requestId: string;
+    request: { headers: Record<string, string>; hasPostData?: boolean; postData?: string };
+  };
+  'Network.requestWillBeSent': { requestId: string; request: { url: string }; type?: string };
+  'Network.loadingFinished': { requestId: string };
+  'Network.loadingFailed': { requestId: string };
+  'Network.responseReceived': { response: { status: number; url: string }; type: string };
+  'Page.frameRequestedNavigation': { frameId: string; url: string };
+  'Page.windowOpen': { url: string };
+  'Page.javascriptDialogOpening': { type: string };
+  'Target.attachedToTarget': { sessionId: string; targetInfo: { targetId: string; type: string } };
+  'Browser.downloadWillBegin': object;
+};
+
+/** The slice of a DevTools session `guardPage` drives; `connect` in web-scenario.ts supplies one. */
+export interface CdpSession {
+  send(method: string, params?: object): Promise<unknown>;
+  on<K extends keyof CdpEvents>(method: K, listener: (event: CdpEvents[K]) => void): void;
+}
+
+type FrameTree = { frameTree: { frame: { id: string } } };
+type Navigation = { errorText?: string };
+type NavigationHistory = { currentIndex: number; entries: { id: number; url: string }[] };
+
+/** The isolated browser's root connection and the session of its one page. */
+interface IsolatedBrowser {
+  root: CdpConnection;
+  cdp: CdpClient;
+  interrupt(error: Error): void;
+  setBlocked(handler: () => void): void;
+  assertHealthy(): void;
+}
 
 const VIEWPORTS = {
   desktop: { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false },
@@ -19,30 +154,47 @@ const TARGET_FILTER = [
 const CONTROLS_LIMIT = 48;
 const REQUEST_LOG_LIMIT = 300;
 
-const clip = (value, limit) => (typeof value === 'string' && value ? value.slice(0, limit) : undefined);
+const clip = (value: unknown, limit: number) =>
+  typeof value === 'string' && value ? value.slice(0, limit) : undefined;
+
+interface SentryFrame {
+  in_app?: boolean;
+  abs_path?: string;
+  filename?: string;
+  lineno?: number;
+  colno?: number;
+  function?: string;
+}
+
+interface SentryEvent {
+  exception?: { values?: { type?: string; value?: string; stacktrace?: { frames?: SentryFrame[] } }[] };
+  logentry?: { formatted?: string; message?: string };
+  message?: string;
+  transaction?: string;
+}
 
 /**
  * What a blocked Sentry envelope says about its error: exception type and message, the innermost
  * app frame and the route. Lets an issue name the error instead of only counting it.
  */
-export function sentryError(envelope) {
+export function sentryError(envelope: unknown): ErrorReport {
   const lines = String(envelope ?? '').split('\n');
   for (let index = 0; index < lines.length - 1; index += 1) {
-    let header;
+    let header: { type?: string } | null;
     try {
       header = JSON.parse(lines[index]);
     } catch {
       continue;
     }
     if (header?.type !== 'event') continue;
-    let event;
+    let event: SentryEvent | null;
     try {
       event = JSON.parse(lines[index + 1]);
     } catch {
       return { message: 'Sentry 이벤트를 읽지 못했습니다' };
     }
     const exception = event?.exception?.values?.at(-1);
-    const frames = Array.isArray(exception?.stacktrace?.frames) ? exception.stacktrace.frames : [];
+    const frames: SentryFrame[] = Array.isArray(exception?.stacktrace?.frames) ? exception.stacktrace.frames : [];
     const frame = frames.findLast((item) => item?.in_app !== false) ?? frames.at(-1);
     const file = frame && (URL.parse(frame.abs_path ?? frame.filename ?? '')?.pathname ?? frame.filename);
     return Object.fromEntries(
@@ -62,7 +214,7 @@ export function sentryError(envelope) {
 }
 
 // Report shape only: origin-relative path without query, identifier-like segments masked.
-function requestWhere(url, origin) {
+function requestWhere(url: string, origin: string) {
   const parsed = URL.parse(url);
   if (!parsed) return 'invalid-url';
   if (parsed.origin !== origin) return `external:${parsed.hostname}`;
@@ -75,18 +227,20 @@ function requestWhere(url, origin) {
 }
 const SELECTOR =
   'a[href],button,select,summary,input[type=radio],input[type=checkbox],[role=link],[role=button],[role=tab],[role=menuitem],[role=option],[role=radio],[role=checkbox],[role=switch]';
-const STATIC_LABELS = Object.entries(LABELS).flatMap(([intent, labels]) => labels.map((label) => [label, intent]));
+const STATIC_LABELS = Object.entries(LABELS).flatMap(([intent, labels]) =>
+  labels.map((label): [string, string] => [label, intent]),
+);
 
 // Serialized, authored DOM inspection only. No selectors, text, URL or executable code comes from the model.
-function inspectDom({ origin, labels, selector, maxControls, requireHydration, target }) {
+function inspectDom({ origin, labels, selector, maxControls, requireHydration, target }: InspectOptions) {
   if (location.origin !== origin || !document.body) return null;
-  const known = new Map(labels);
+  const known = new Map<string | undefined, string>(labels);
   const width = document.documentElement.clientWidth;
-  const height = visualViewport.height;
-  const locator = document.scrollingElement;
+  const height = visualViewport!.height;
+  const locator = document.scrollingElement!;
   const controls = [];
-  const found = document.querySelectorAll(selector);
-  const visiblePoint = (node) => {
+  const found = document.querySelectorAll<ControlElement>(selector);
+  const visiblePoint = (node: Element) => {
     const r = node.getBoundingClientRect();
     const left = Math.max(0, r.left),
       right = Math.min(width, r.right);
@@ -99,7 +253,7 @@ function inspectDom({ origin, labels, selector, maxControls, requireHydration, t
     return hit && node.contains(hit) ? { x, y } : null;
   };
   let hydrated = !requireHydration || Object.keys(document).some((key) => key.startsWith('__reactContainer$'));
-  const baseTarget = document.querySelector('base[target]')?.target;
+  const baseTarget = document.querySelector<HTMLBaseElement>('base[target]')?.target;
   const forbiddenPath = /^\/(?:api|@fs|@vite|@id|node_modules)(?:\/|$)/;
   for (const [index, node] of found.entries()) {
     if (!hydrated)
@@ -138,9 +292,12 @@ function inspectDom({ origin, labels, selector, maxControls, requireHydration, t
     const intent = names.map((name) => known.get(name?.trim().replace(/\s+/g, ' '))).find(Boolean) ?? 'unknown';
     const tag = node.tagName;
     const declared = node.getAttribute('role');
-    const role = ['link', 'button', 'tab', 'menuitem', 'option', 'radio', 'checkbox', 'switch'].includes(declared)
-      ? declared
-      : ({ A: 'link', SUMMARY: 'disclosure', SELECT: 'select', INPUT: node.type }[tag] ?? 'button');
+    const role = (
+      ['link', 'button', 'tab', 'menuitem', 'option', 'radio', 'checkbox', 'switch'] as (string | null)[]
+    ).includes(declared)
+      ? declared!
+      : (({ A: 'link', SUMMARY: 'disclosure', SELECT: 'select', INPUT: node.type } as Record<string, string>)[tag] ??
+        'button');
     const dialog = node.closest('dialog,[role=dialog]');
     const region = dialog
       ? 'dialog'
@@ -178,7 +335,7 @@ function inspectDom({ origin, labels, selector, maxControls, requireHydration, t
     // Opening a native select cannot be explored without an option-oriented action; omit it.
     if (tag === 'SELECT') continue;
     const expectation =
-      href && href !== location.href && URL.parse(href).hash === location.hash
+      href && href !== location.href && URL.parse(href)!.hash === location.hash
         ? 'navigation'
         : expanded === 'false'
           ? 'expand'
@@ -192,7 +349,11 @@ function inspectDom({ origin, labels, selector, maxControls, requireHydration, t
     // Explore entry links or declared transient UI, not bare add/remove commands.
     if ((intent === 'add' || intent === 'remove') && expectation === 'none') continue;
     const row = { index, role, intent, region, state, expectation, href };
-    if (target && location.href === target.page && Object.keys(row).every((key) => row[key] === target.control[key]))
+    if (
+      target &&
+      location.href === target.page &&
+      (Object.keys(row) as (keyof typeof row)[]).every((key) => row[key] === target.control[key])
+    )
       return point;
     controls.push(row);
   }
@@ -207,7 +368,7 @@ function inspectDom({ origin, labels, selector, maxControls, requireHydration, t
     (node) => node.textContent.trim() === '개발 중인 페이지입니다' && visiblePoint(node),
   );
   const shownDialog = [...document.querySelectorAll('dialog[open],[role=dialog]')].some((node) => visiblePoint(node));
-  const present = (node) => {
+  const present = (node: Element) => {
     const rect = node.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0 && node.checkVisibility({ checkVisibilityCSS: true });
   };
@@ -219,7 +380,7 @@ function inspectDom({ origin, labels, selector, maxControls, requireHydration, t
       (node) =>
         present(node) &&
         (node.matches('input[type=search],[role=searchbox]') ||
-          known.get(node.getAttribute('aria-label').trim().replace(/\s+/g, ' ')) === 'search'),
+          known.get(node.getAttribute('aria-label')!.trim().replace(/\s+/g, ' ')) === 'search'),
     )
   )
     capabilities.push('search-field');
@@ -228,8 +389,8 @@ function inspectDom({ origin, labels, selector, maxControls, requireHydration, t
   // A sign-in gate opened in place of the destination (KOIN's LoginRequiredModal has no dialog
   // semantics): an overlay that says sign-in is required and offers a known login control.
   // The text is only matched, never copied into the report.
-  const overlayOf = (node) => {
-    for (let current = node; current && current !== document.body; current = current.parentElement)
+  const overlayOf = (node: Element) => {
+    for (let current: Element | null = node; current && current !== document.body; current = current.parentElement)
       if (
         current.matches('dialog[open],[role=dialog],[aria-modal=true]') ||
         getComputedStyle(current).position === 'fixed'
@@ -238,7 +399,7 @@ function inspectDom({ origin, labels, selector, maxControls, requireHydration, t
     return null;
   };
   const gateText = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
-    acceptNode: (text) =>
+    acceptNode: (text: Text) =>
       /로그인이 필요|로그인 후 이용|(?:log|sign) in to continue|requires? (?:a )?(?:log|sign)-?in/i.test(text.data)
         ? NodeFilter.FILTER_ACCEPT
         : NodeFilter.FILTER_SKIP,
@@ -247,7 +408,7 @@ function inspectDom({ origin, labels, selector, maxControls, requireHydration, t
     const overlay = text.parentElement && present(text.parentElement) && overlayOf(text.parentElement);
     if (
       overlay &&
-      [...overlay.querySelectorAll('a,button,[role=button],[role=link]')].some(
+      [...overlay.querySelectorAll<HTMLElement>('a,button,[role=button],[role=link]')].some(
         (node) => present(node) && known.get(node.innerText?.trim().replace(/\s+/g, ' ')) === 'login',
       )
     ) {
@@ -257,7 +418,7 @@ function inspectDom({ origin, labels, selector, maxControls, requireHydration, t
   }
   const surfaces = [
     ...new Set(
-      [...document.querySelectorAll('h1,h2,[role=heading],header span')]
+      [...document.querySelectorAll<HTMLElement>('h1,h2,[role=heading],header span')]
         .filter(present)
         .map((node) => known.get(node.innerText?.trim()))
         .filter(Boolean),
@@ -279,25 +440,61 @@ function inspectDom({ origin, labels, selector, maxControls, requireHydration, t
   };
 }
 
+export interface GuardOptions {
+  origin: string;
+  mainFrame: string;
+  /** Private nonce the local Stage proxy requires on a credential POST. */
+  loginToken?: string;
+  credentials?: boolean;
+  /** `METHOD /path` keys of the bodyless fixture writes a trusted click may release, once each. */
+  fixtureWrites?: Iterable<string>;
+  signal?: AbortSignal;
+  onFailure: (error: Error) => void;
+}
+
+/** The request policy enforced on one page, with what it counted. */
+export interface PageGuard {
+  counters(): RequestCounters;
+  requestLog(): RequestCount[];
+  errorReports(start?: number, end?: number): ErrorReport[];
+  blockNavigation(): void;
+  quiet(): boolean;
+  canReauthenticate(): boolean;
+  submitCredential(path: string, submit: () => unknown): Promise<void>;
+  clickFixtureWrite(method: string, path: string, click: () => unknown): Promise<void>;
+}
+
+interface Permit {
+  path: string;
+  resolve: (value: unknown) => void;
+}
+
 export async function guardPage(
-  cdp,
-  { origin, mainFrame, loginToken, credentials = Boolean(loginToken), fixtureWrites, signal, onFailure },
-) {
-  const counters = { mutation: 0, navigation: 0, external: 0, failedRead: 0, background: 0, reportedError: 0 };
-  const requestLog = new Map();
+  cdp: CdpSession,
+  { origin, mainFrame, loginToken, credentials = Boolean(loginToken), fixtureWrites, signal, onFailure }: GuardOptions,
+): Promise<PageGuard> {
+  const counters: RequestCounters = {
+    mutation: 0,
+    navigation: 0,
+    external: 0,
+    failedRead: 0,
+    background: 0,
+    reportedError: 0,
+  };
+  const requestLog = new Map<string, number>();
   // One entry per counted `reportedError`, so counter snapshots slice the errors between them.
-  const reportedErrors = [];
-  const note = (key) => {
+  const reportedErrors: ErrorReport[] = [];
+  const note = (key: string) => {
     if (requestLog.has(key) || requestLog.size < REQUEST_LOG_LIMIT) requestLog.set(key, (requestLog.get(key) ?? 0) + 1);
   };
-  const pending = new Set();
+  const pending = new Set<string>();
   let changed = Date.now();
-  let loginPermit;
-  let writePermit;
+  let loginPermit: Permit | undefined;
+  let writePermit: (Permit & { method: string }) | undefined;
   const remainingWrites = new Set(fixtureWrites);
   const consumed = new Set();
   const fail = () => onFailure(new Error('Browser request policy could not be enforced'));
-  const track = (url, type) => {
+  const track = (url: string, type: string | undefined) => {
     const parsed = URL.parse(url);
     return parsed?.origin === origin && (type === 'Document' || parsed.pathname.startsWith('/api/'));
   };
@@ -305,7 +502,8 @@ export async function guardPage(
     const { requestId, request } = event;
     const disposition = requestDisposition(event, { origin, mainFrame, permittedPath: loginPermit?.path });
     if (disposition === 'credential') {
-      const { path: permittedPath, resolve } = loginPermit;
+      // The policy answers `credential` only for the path of a held permit.
+      const { path: permittedPath, resolve } = loginPermit!;
       consumed.add(permittedPath);
       loginPermit = undefined;
       // The local Stage proxy also requires the private nonce. Deployed Stage gets the app's own
@@ -355,7 +553,7 @@ export async function guardPage(
       pending.add(requestId);
     }
   });
-  const complete = ({ requestId }) => {
+  const complete = ({ requestId }: { requestId: string }) => {
     if (pending.delete(requestId)) changed = Date.now();
   };
   cdp.on('Network.loadingFinished', complete);
@@ -437,37 +635,46 @@ export async function guardPage(
   };
 }
 
-async function attachIsolated(debugPort, signal) {
+async function attachIsolated(debugPort: number, signal: AbortSignal): Promise<IsolatedBrowser> {
   const local = `http://127.0.0.1:${debugPort}`;
   const { webSocketDebuggerUrl, targetId } = await waitFor(
     'isolated Chrome',
     async () => {
-      const options = { signal: AbortSignal.any([signal, AbortSignal.timeout(2_000)]), redirect: 'error' };
-      const list = await (await fetch(`${local}/json/list`, options)).json();
+      const options: RequestInit = {
+        signal: AbortSignal.any([signal, AbortSignal.timeout(2_000)]),
+        redirect: 'error',
+      };
+      const list = (await (await fetch(`${local}/json/list`, options)).json()) as {
+        id: string;
+        type: string;
+        url: string;
+      }[];
       const initialPage = list.find(({ type, url }) => type === 'page' && url === 'about:blank');
       if (!initialPage) return null;
-      const browser = await (await fetch(`${local}/json/version`, options)).json();
+      const browser = (await (await fetch(`${local}/json/version`, options)).json()) as {
+        webSocketDebuggerUrl: string;
+      };
       return { webSocketDebuggerUrl: browser.webSocketDebuggerUrl, targetId: initialPage.id };
     },
     15_000,
     signal,
   );
   const root = await connect(webSocketDebuggerUrl, signal);
-  let onBlockedTarget;
-  let failure;
-  let session;
-  const interrupt = (error) => {
+  let onBlockedTarget: (() => void) | undefined;
+  let failure: Error | undefined;
+  let session: CdpClient | undefined;
+  const interrupt = (error: Error) => {
     failure ??= error;
     root.close();
   };
-  const unexpectedTarget = ({ targetInfo }) => {
+  const unexpectedTarget = ({ targetInfo }: CdpEvents['Target.attachedToTarget']) => {
     onBlockedTarget?.();
     // Other tabs are paused before their scripts run. Worker and iframe targets
     // remain paused for the life of this isolated browser, never given network access.
     if (targetInfo.type === 'page')
       void root.send('Target.closeTarget', { targetId: targetInfo.targetId }).catch(interrupt);
   };
-  root.on('Target.attachedToTarget', (event) => {
+  root.on('Target.attachedToTarget', (event: CdpEvents['Target.attachedToTarget']) => {
     if (event.targetInfo.targetId === targetId) session = root.session(event.sessionId);
     else unexpectedTarget(event);
   });
@@ -498,6 +705,43 @@ async function attachIsolated(debugPort, signal) {
   }
 }
 
+/** What a `prepare` hook (sign-in, preflight) gets to drive the page before exploration starts. */
+export interface SessionContext {
+  cdp: CdpClient;
+  page: Page;
+  origin: string;
+  submitStageLogin(submit: () => unknown): Promise<void>;
+  submitStageReauth(submit: () => unknown): Promise<void>;
+  clickFixtureWrite?: PageGuard['clickFixtureWrite'];
+}
+
+export interface BrowserSessionOptions {
+  origin: string;
+  viewport?: Viewport;
+  signal?: AbortSignal;
+  loginToken?: string;
+  credentials?: boolean;
+  fixtureWrites?: string[];
+  prepare?: (context: SessionContext, signal: AbortSignal) => unknown;
+  requireHydration?: boolean;
+  binary?: string;
+  entryPath?: string;
+}
+
+/** One isolated, policy-guarded Chrome page opened on the explored origin. */
+export interface BrowserSession {
+  /** Counters after `prepare` and before the entry point loaded. */
+  initialCounters: RequestCounters;
+  observe(): Promise<PageState>;
+  goto(entry: string): Promise<void>;
+  perform(action: PlannerAction, control: ControlRow | undefined, state: PageState): Promise<boolean>;
+  counters: PageGuard['counters'];
+  requestLog: PageGuard['requestLog'];
+  errorReports: PageGuard['errorReports'];
+  screenshot: Page['screenshotViewport'];
+  close(): Promise<void>;
+}
+
 export async function openBrowserSession({
   origin,
   viewport = 'desktop',
@@ -509,12 +753,12 @@ export async function openBrowserSession({
   requireHydration = true,
   binary,
   entryPath = '/',
-}) {
+}: BrowserSessionOptions): Promise<BrowserSession> {
   const lifetime = new AbortController();
   const signal = overallSignal ? AbortSignal.any([lifetime.signal, overallSignal]) : lifetime.signal;
   const profile = await mkdtemp(path.join(os.tmpdir(), 'koin-web-explore-'));
-  let chrome;
-  let connection;
+  let chrome: ChromeProcess | undefined;
+  let connection: IsolatedBrowser | undefined;
   const close = async () => {
     lifetime.abort();
     connection?.root.close();
@@ -527,9 +771,10 @@ export async function openBrowserSession({
   try {
     const debugPort = await freePort();
     chrome = await startChrome(profile, debugPort, { isolated: true, binary });
-    connection = await attachIsolated(debugPort, signal);
-    const { cdp } = connection;
-    const { frameTree } = await cdp.send('Page.getFrameTree');
+    const attached = await attachIsolated(debugPort, signal);
+    connection = attached;
+    const { cdp } = attached;
+    const { frameTree } = await cdp.send<FrameTree>('Page.getFrameTree');
     const guard = await guardPage(cdp, {
       origin,
       mainFrame: frameTree.frame.id,
@@ -537,9 +782,9 @@ export async function openBrowserSession({
       credentials: Boolean(loginToken) || credentials,
       fixtureWrites,
       signal,
-      onFailure: connection.interrupt,
+      onFailure: attached.interrupt,
     });
-    connection.setBlocked(guard.blockNavigation);
+    attached.setBlocked(guard.blockNavigation);
     const dimensions = VIEWPORTS[viewport];
     await cdp.send('Emulation.setDeviceMetricsOverride', dimensions);
     if (viewport === 'mobile') {
@@ -547,7 +792,7 @@ export async function openBrowserSession({
     }
     await cdp.send('Runtime.runIfWaitingForDebugger');
     const page = createPage(cdp, { signal, clickTimeoutMs: 10_000 });
-    const context = {
+    const context: SessionContext = {
       cdp,
       page,
       origin,
@@ -557,13 +802,13 @@ export async function openBrowserSession({
     };
     if (prepare) await prepare(context, signal);
     const initialCounters = guard.counters();
-    const target = (entry) => {
+    const target = (entry: string) => {
       const url = new URL(entry, origin);
       if (url.origin !== origin || url.username || url.password)
         throw new Error('Entry must stay on the explored origin');
       return url.href;
     };
-    const { errorText } = await cdp.send('Page.navigate', { url: target(entryPath) });
+    const { errorText } = await cdp.send<Navigation>('Page.navigate', { url: target(entryPath) });
     if (errorText) throw new Error('Could not open the exploration entry point');
     await waitFor(
       'exploration entry point',
@@ -571,8 +816,9 @@ export async function openBrowserSession({
       10_000,
       signal,
     );
-    const floor = (await cdp.send('Page.getNavigationHistory')).currentIndex;
-    const probe = (target) => {
+    const floor = (await cdp.send<NavigationHistory>('Page.getNavigationHistory')).currentIndex;
+    // `Value` is what `inspectDom` answers: the page state, or the point of the requested control.
+    const probe = <Value>(target?: RequestedTarget) => {
       const state = `(${inspectDom})(${JSON.stringify({
         origin,
         labels: STATIC_LABELS,
@@ -581,7 +827,7 @@ export async function openBrowserSession({
         requireHydration,
         target,
       })})`;
-      return page.evaluate(
+      return page.evaluate<Value>(
         !target && guard.canReauthenticate()
           ? `(() => { const state = ${state}; return state && {...state, authPrompt: Boolean(${passwordPromptExpression(origin)})}; })()`
           : state,
@@ -590,12 +836,12 @@ export async function openBrowserSession({
     return {
       initialCounters,
       async observe() {
-        let previous;
+        let previous: string | undefined;
         const state = await waitFor(
           'settled exploration UI',
           async () => {
-            connection.assertHealthy();
-            const current = await probe();
+            attached.assertHealthy();
+            const current = await probe<DomState | null>();
             if (!current?.ready || !guard.quiet()) {
               previous = undefined;
               return null;
@@ -608,26 +854,26 @@ export async function openBrowserSession({
           10_000,
           signal,
         );
-        const history = await cdp.send('Page.getNavigationHistory');
+        const history = await cdp.send<NavigationHistory>('Page.getNavigationHistory');
         const prior = history.entries[history.currentIndex - 1];
         return { ...state, canGoBack: history.currentIndex > floor && URL.parse(prior?.url)?.origin === origin };
       },
       // Open another registered screen in the same signed-in session.
       async goto(entry) {
-        connection.assertHealthy();
-        const { errorText: failed } = await cdp.send('Page.navigate', { url: target(entry) });
+        attached.assertHealthy();
+        const { errorText: failed } = await cdp.send<Navigation>('Page.navigate', { url: target(entry) });
         if (failed) throw new Error('Could not open the screen');
         await waitFor('screen', () => page.evaluate(`location.origin === ${JSON.stringify(origin)}`), 10_000, signal);
         await delay(300, undefined, { signal });
       },
       async perform(action, control, state) {
-        connection.assertHealthy();
+        attached.assertHealthy();
         if (action === 'click') {
-          const point = await probe({ page: state.href, control });
+          const point = await probe<Point | null>({ page: state.href, control });
           if (!point) return false;
           await page.clickPoint(point);
         } else if (action === 'back') {
-          const history = await cdp.send('Page.getNavigationHistory');
+          const history = await cdp.send<NavigationHistory>('Page.getNavigationHistory');
           const prior = history.entries[history.currentIndex - 1];
           if (history.currentIndex <= floor || URL.parse(prior?.url)?.origin !== origin) return false;
           await cdp.send('Page.navigateToHistoryEntry', { entryId: prior.id });

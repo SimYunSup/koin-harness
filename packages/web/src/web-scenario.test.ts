@@ -4,7 +4,14 @@ import { expectedBlocks, matchesBlocks, publicFailures } from './web-scenario.ts
 
 test('a healthy home redirect cannot stand in for the requested screen', () => {
   const visit = {
-    state: { ready: true, hydrated: true, url: 'http://localhost:3000/' },
+    state: {
+      ready: true,
+      hydrated: true,
+      url: 'http://localhost:3000/',
+      title: '',
+      notFound: false,
+      errorBoundaries: [],
+    },
     record: { documentStatus: 200, exceptions: [], consoleErrors: [], failedRequests: [] },
   };
   assert.deepEqual(publicFailures({ path: '/profile' }, 'http://localhost:3000', visit), [

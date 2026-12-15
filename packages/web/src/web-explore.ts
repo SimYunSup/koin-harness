@@ -1,14 +1,260 @@
 #!/usr/bin/env bun
 import { spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { openBrowserSession } from './web-explore-browser.ts';
+import type {
+  Capability,
+  ControlExpectation,
+  ControlRow,
+  ControlState,
+  ErrorReport,
+  PageState,
+  RequestCount,
+  RequestCounters,
+  Viewport,
+} from './web-explore-browser.ts';
 import { createPlanner, DEPLOYED_STAGE, plannerView, validateDecision } from './web-explore-policy.ts';
+import type {
+  Planner,
+  PlannerAction,
+  PlannerChoices,
+  PlannerControl,
+  PlannerDecision,
+  PlannerGoal,
+} from './web-explore-policy.ts';
 import { signInDeployedStage, stageConfig, stagePreflight } from './web-screen-auth.ts';
+import type { StageScreen } from './web-screen-auth.ts';
 import { beginScreenRun, verifyRevisions } from './web-screen-evidence.ts';
 import { killTree, startServer, waitFor, waitForServer } from './web-scenario.ts';
+
+/** An observed page with its normalized route shape and what its load or step reported. */
+export interface ViewState extends PageState {
+  view: string;
+  /** Uncaught errors the app reported during the load or step that led here. */
+  reportedErrors?: number;
+  errorReports?: ErrorReport[];
+}
+
+/** What exploration needs from a browser session; `openBrowserSession` supplies it, tests a fixture. */
+export interface ExploreSession {
+  initialCounters?: RequestCounters;
+  observe(): Promise<PageState>;
+  goto(entry: string): Promise<void>;
+  perform(action: PlannerAction, control: ControlRow | undefined, state: ViewState): Promise<boolean>;
+  counters(): RequestCounters;
+  requestLog?(): RequestCount[];
+  errorReports?(start: number, end: number): ErrorReport[];
+  close(): Promise<void>;
+}
+
+export type Capture<S> = (session: S, name: string) => unknown;
+
+/** One validated planner decision, resolved to the control it names. */
+export interface Step {
+  action: PlannerAction;
+  goal: PlannerGoal;
+  control?: ControlRow;
+  /** Position of the control among same-looking ones (intent, role, region), counted from 1. */
+  occurrence?: number;
+}
+
+export type ControlLabel = Pick<ControlRow, 'intent' | 'role' | 'region'>;
+
+/** Blocked or failed requests one load or step caused, by counter; only non-zero counts. */
+export type BlockedDelta = Partial<Record<'mutation' | 'navigation' | 'failedRead', number>>;
+
+export type StepOutcome = 'policy-blocked' | 'stale-control' | 'changed' | 'unchanged';
+
+/** One explored step as the report keeps it: normalized views and control labels only. */
+export interface TraceRow {
+  action: PlannerAction;
+  goal: PlannerGoal;
+  intent: string | null;
+  control: ControlLabel | null;
+  occurrence: number | null;
+  from: string;
+  to: string | null;
+  outcome: StepOutcome;
+  sameViewUrlChanged?: boolean;
+  blocked?: BlockedDelta;
+  reportedErrors?: number;
+  /** Sweep only: the screen this step started from. */
+  entry?: string;
+  /** Why the step's destination is excluded from the sweep. */
+  exclusion?: string;
+}
+
+export type FindingSignature =
+  | 'rendered-error-boundary'
+  | 'uncaught-error-reported'
+  | 'anonymous-protected-screen'
+  | 'horizontal-page-overflow'
+  | 'intent-destination-mismatch'
+  | 'navigation-did-not-complete'
+  | 'announced-control-state-unchanged';
+
+/** A broken browser-observable invariant. */
+export interface Finding {
+  signature: FindingSignature;
+  expected?: string;
+  errors?: ErrorReport[];
+}
+
+export interface Reproduction {
+  steps: TraceRow[];
+  capabilities: Capability[];
+  surfaces: string[];
+}
+
+export type ReplayStatus = 'matched' | 'diverged' | 'blocked' | 'unavailable';
+
+/** A finding as reported, after a fresh browser tried to reproduce it. */
+export interface Candidate {
+  status: 'reproduced' | 'suspected';
+  signature: FindingSignature;
+  expected: string | null;
+  errors?: ErrorReport[];
+  view: string;
+  entry?: string;
+  replay: ReplayStatus;
+  reproduction: Reproduction;
+  observed: string | null;
+  repeated: string | null;
+}
+
+/** How a sweep dealt with one screen. */
+export interface CoverageRow {
+  entry: string;
+  view: string | null;
+  steps: number;
+  outcome: string;
+  reason?: string;
+  issues?: RequestCount[];
+}
+
+/** Coverage of earlier runs, read from their reports. */
+export interface Memory {
+  tried: Map<string, number>;
+  views: Map<string, number>;
+  entries: Map<string, number>;
+  entryViews: Set<string>;
+  coveredEntries: Set<string>;
+  sweepCycle: number;
+}
+
+/** Earlier reports must match this to count toward a scheduled sweep. */
+export interface ResumeScope {
+  appSha: string | null;
+  viewport: string;
+  stepsPerEntry: number;
+}
+
+export interface SweepScope {
+  cycle: number;
+  covered: Set<string>;
+}
+
+export interface ExploreOptions<S extends ExploreSession = ExploreSession> {
+  openSession(entry?: string): Promise<S>;
+  planner: Planner;
+  steps?: number;
+  capture?: Capture<S>;
+  signal?: AbortSignal;
+  deployed?: boolean;
+  memory?: Pick<Memory, 'tried' | 'views'>;
+  entries?: string[];
+  stepsPerEntry?: number;
+  protectedViews?: ReadonlySet<string> | null;
+  skipRoutes?: ReadonlyMap<string, string>;
+  coveredRoutes?: ReadonlySet<string>;
+}
+
+export interface ExploreResult {
+  status: 'no-candidates' | 'reproduced' | 'suspected';
+  termination: string;
+  trace: TraceRow[];
+  network: RequestCounters | undefined;
+  requests: RequestCount[];
+  rejections: number;
+  coverage?: CoverageRow[];
+  candidates: Candidate[];
+  screenshots: string[];
+}
+
+type BlockCounters = Pick<RequestCounters, 'mutation' | 'navigation' | 'failedRead'>;
+type AvailableControl = ControlRow & PlannerControl & { withheld: boolean };
+
+interface Attempt {
+  href: string;
+  action: PlannerAction;
+  control: ControlRow | undefined;
+  key: string | undefined;
+  blocked: boolean;
+}
+
+/** One replayable step with the page fingerprints around it. */
+interface ReplayStep {
+  step: Step;
+  before: string;
+  after: string;
+}
+
+/** A finding as first observed, with what a replay needs. */
+interface Observed extends Finding {
+  number: number;
+  entry: string | undefined;
+  state: string;
+  view: string;
+  prefix: ReplayStep[];
+  reproduction: Reproduction;
+  screenshot: string | null;
+}
+
+interface StepResult {
+  after: ViewState | undefined;
+  outcome: StepOutcome;
+  blocked: BlockedDelta | null;
+  reportedErrors?: number;
+}
+
+/** What an earlier run's `result.json` may hold; every field is checked before it is used. */
+interface StoredReport {
+  access?: string;
+  target?: string;
+  appSha?: string | null;
+  viewport?: string;
+  mode?: string;
+  stepsPerEntry?: number;
+  status?: string;
+  coveredEntries?: unknown;
+  sweepCycle?: unknown;
+  entry?: unknown;
+  trace?: unknown;
+}
+
+/** `screens/web.json`, as far as exploration reads it. */
+interface ScreenCatalog {
+  screens: { access?: string; path: string }[];
+}
+
+/** The result of a run that could not finish. */
+interface HarnessFailure {
+  status: 'harness-error';
+  phase: string;
+  termination: string;
+  plannerFailure?: string;
+  loginFailure?: string;
+  trace: TraceRow[];
+  candidates: Candidate[];
+  screenshots: string[];
+}
+
+/** A caught value: only these two fields are ever read from it. */
+type Thrown = { code?: unknown; message?: unknown } | null | undefined;
 
 const ORIGIN = 'http://localhost:3000';
 const MAX_STEPS = 800;
@@ -16,7 +262,7 @@ const TOTAL_MS = 120 * 60_000;
 const MAX_CANDIDATES = 5;
 // Each model-driven finding costs a replay and ends the run at the budget. A missing login guard is
 // found on load and bounded by the catalog's login screens, so it never cuts a sweep short.
-const budgeted = (found) => found.filter((item) => item.signature !== 'anonymous-protected-screen').length;
+const budgeted = (found: Finding[]) => found.filter((item) => item.signature !== 'anonymous-protected-screen').length;
 const MAX_CONSECUTIVE_REJECTIONS = 4;
 const MEMORY_RUNS = 60;
 const REPORT_LIMIT = 2 * 1024 * 1024;
@@ -28,7 +274,7 @@ const SAFE_ROUTE_PARTS = new Set(
   ),
 );
 
-function routeShape(href) {
+function routeShape(href: string) {
   const segments = new URL(href).pathname.split('/').filter(Boolean);
   return `/${segments
     .slice(0, 8)
@@ -36,31 +282,43 @@ function routeShape(href) {
     .join('/')}`;
 }
 
-const routePath = (url) => new URL(url, ORIGIN).pathname.replace(/\/+$/, '') || '/';
+const routePath = (url: string) => new URL(url, ORIGIN).pathname.replace(/\/+$/, '') || '/';
 
-function stateWithView(state) {
+function stateWithView(state: PageState): ViewState {
   return { ...state, view: routeShape(state.href) };
 }
 
 // Uncaught errors the app reported (blocked Sentry event envelopes) between two counter snapshots,
 // with what each envelope said (type, message, innermost frame).
-function noteReported(state, session, start, end) {
+function noteReported(
+  state: ViewState,
+  session: Pick<ExploreSession, 'errorReports'>,
+  start: Pick<RequestCounters, 'reportedError'> | undefined,
+  end: Pick<RequestCounters, 'reportedError'> | undefined,
+) {
   const from = start?.reportedError ?? 0;
   const to = end?.reportedError ?? 0;
   state.reportedErrors = to - from;
   if (to > from) state.errorReports = session.errorReports?.(from, to) ?? [];
 }
 
-function sameControl(a, b) {
+function sameControl(a: ControlRow, b: ControlRow) {
   return (
     a.index === b.index && a.role === b.role && a.intent === b.intent && a.region === b.region && a.href === b.href
   );
 }
 
-const controlKey = (view, control) => `${view}|${control.intent}|${control.role}|${control.region}`;
+const controlKey = (view: string, control: ControlLabel) =>
+  `${view}|${control.intent}|${control.role}|${control.region}`;
 
-function availableActions(state, attempts, memory, allowStop, skipRoutes) {
-  const prior = (list, control) =>
+function availableActions(
+  state: ViewState,
+  attempts: Attempt[],
+  memory: Pick<Memory, 'tried'> | undefined,
+  allowStop: boolean,
+  skipRoutes: ReadonlyMap<string, string> | undefined,
+): PlannerChoices & { controls: AvailableControl[] } {
+  const prior = (list: Attempt[], control: ControlRow) =>
     list.some((item) => item.href === state.href && item.control && sameControl(item.control, control));
   const blocked = attempts.filter((item) => item.blocked);
   // Ids stay the DOM order index; a control whose press was blocked is withheld from the planner.
@@ -76,9 +334,10 @@ function availableActions(state, attempts, memory, allowStop, skipRoutes) {
       };
     })
     .filter((control) => !control.withheld && !(control.href && skipRoutes?.has(routePath(control.href))));
-  const moves = [];
+  const moves: PlannerAction[] = [];
   if (controls.length) moves.push('click');
-  const allowed = (action) => !blocked.some((item) => item.href === state.href && item.action === action);
+  const allowed = (action: PlannerAction) =>
+    !blocked.some((item) => item.href === state.href && item.action === action);
   if (state.canGoBack && allowed('back')) moves.push('back');
   if (state.canScrollUp && allowed('scroll-up')) moves.push('scroll-up');
   if (state.canScrollDown && allowed('scroll-down')) moves.push('scroll-down');
@@ -89,10 +348,10 @@ function availableActions(state, attempts, memory, allowStop, skipRoutes) {
 
 // CDP fails every blocked request, so a block never reaches Stage. It only marks the step
 // as unable to substantiate a finding and withholds that control for the rest of the run.
-function blockedDelta(before, after) {
+function blockedDelta(before: BlockCounters, after: BlockCounters): BlockedDelta | null {
   const delta = Object.fromEntries(
-    ['mutation', 'navigation', 'failedRead']
-      .map((key) => [key, after[key] - before[key]])
+    (['mutation', 'navigation', 'failedRead'] as const)
+      .map((key): [string, number] => [key, after[key] - before[key]])
       .filter(([, value]) => value > 0),
   );
   return Object.keys(delta).length ? delta : null;
@@ -100,7 +359,7 @@ function blockedDelta(before, after) {
 
 // Loading a screen can attempt embedded navigation before the same-origin UI settles.
 // The deployed app may also emit telemetry. CDP blocks and records both.
-function loadBlock(start, settled, deployed) {
+function loadBlock(start: BlockCounters, settled: BlockCounters, deployed: boolean) {
   const delta = blockedDelta(
     { ...start, navigation: settled.navigation, mutation: deployed ? settled.mutation : start.mutation },
     settled,
@@ -109,7 +368,7 @@ function loadBlock(start, settled, deployed) {
   return delta.mutation || delta.navigation ? 'policy-blocked' : 'read-failed';
 }
 
-function startupBlock(session, deployed) {
+function startupBlock(session: Pick<ExploreSession, 'initialCounters' | 'counters'>, deployed: boolean) {
   return loadBlock(
     session.initialCounters ?? { mutation: 0, navigation: 0, failedRead: 0 },
     session.counters(),
@@ -117,7 +376,7 @@ function startupBlock(session, deployed) {
   );
 }
 
-const EXPECTED_CAPABILITY = {
+const EXPECTED_CAPABILITY: Record<string, Capability | undefined> = {
   passwordChange: 'password-change-form',
   search: 'search-field',
   login: 'login-form',
@@ -128,10 +387,16 @@ const EXPECTED_CAPABILITY = {
 // intermediate step; compare the destination only after completing it.
 // `protectedViews` (anonymous runs only) holds the route shapes the catalog marks login-only:
 // arriving on one without a login form or prompt means its content rendered without a session.
-export function findCandidate(before, after, step, originalIntent, protectedViews) {
+export function findCandidate(
+  before: ViewState | null,
+  after: ViewState,
+  step?: Step,
+  originalIntent?: Step,
+  protectedViews?: ReadonlySet<string> | null,
+): Finding | null {
   if (after.renderedError && !before?.renderedError) return { signature: 'rendered-error-boundary' };
   // `reportedErrors` counts only what this load or step reported, so an earlier error is not reported again.
-  if (after.reportedErrors > 0)
+  if ((after.reportedErrors ?? 0) > 0)
     return {
       signature: 'uncaught-error-reported',
       ...(after.errorReports?.length ? { errors: after.errorReports.slice(0, 3) } : {}),
@@ -145,11 +410,13 @@ export function findCandidate(before, after, step, originalIntent, protectedView
     return { signature: 'anonymous-protected-screen' };
   if (after.overflow && !before?.overflow) return { signature: 'horizontal-page-overflow' };
   if (!step || !before) return null;
+  const { control } = step;
   const goal = originalIntent?.goal ?? step.goal;
-  const intent = originalIntent?.control?.intent ?? step.control?.intent;
-  const capability = EXPECTED_CAPABILITY[intent];
+  const intent = originalIntent?.control?.intent ?? control?.intent;
+  const capability = intent === undefined ? undefined : EXPECTED_CAPABILITY[intent];
   if (
     capability &&
+    intent !== undefined &&
     goal === 'navigate' &&
     !after.authPrompt &&
     after.href !== before.href &&
@@ -160,21 +427,26 @@ export function findCandidate(before, after, step, originalIntent, protectedView
     return { signature: 'intent-destination-mismatch', expected: capability };
   // A sign-in gate the click opened (anonymous use of a members-only link) is the link's answer.
   if (
-    step.control?.expectation === 'navigation' &&
+    control?.expectation === 'navigation' &&
     before.href === after.href &&
     !after.authPrompt &&
     before.shownDialog === after.shownDialog &&
     !(after.capabilities.includes('login-prompt') && !before.capabilities.includes('login-prompt'))
   )
     return { signature: 'navigation-did-not-complete' };
-  const state = { expand: 'expanded', collapse: 'collapsed', select: 'selected' }[step.control?.expectation];
-  const observed = step.control && after.controls.find((item) => sameControl(item, step.control));
-  if (state && observed && observed.state === step.control.state && before.href === after.href)
+  const announced: Partial<Record<ControlExpectation, ControlState>> = {
+    expand: 'expanded',
+    collapse: 'collapsed',
+    select: 'selected',
+  };
+  const state = control ? announced[control.expectation] : undefined;
+  const observed = control && after.controls.find((item) => sameControl(item, control));
+  if (state && observed && observed.state === control?.state && before.href === after.href)
     return { signature: 'announced-control-state-unchanged', expected: state };
   return null;
 }
 
-function fingerprint(state) {
+function fingerprint(state: ViewState) {
   return JSON.stringify([
     state.href,
     state.surfaces,
@@ -186,9 +458,17 @@ function fingerprint(state) {
   ]);
 }
 
-const controlLabel = (control) => control && { intent: control.intent, role: control.role, region: control.region };
+const controlLabel = (control: ControlRow | undefined): ControlLabel | undefined =>
+  control && { intent: control.intent, role: control.role, region: control.region };
 
-function traceRow(step, before, after, outcome, blocked, reportedErrors) {
+function traceRow(
+  step: Step,
+  before: ViewState,
+  after: ViewState | undefined,
+  outcome: StepOutcome,
+  blocked: BlockedDelta | null,
+  reportedErrors: number | undefined,
+): TraceRow {
   return {
     action: step.action,
     goal: step.goal,
@@ -204,7 +484,7 @@ function traceRow(step, before, after, outcome, blocked, reportedErrors) {
   };
 }
 
-async function perform(session, before, step) {
+async function perform(session: ExploreSession, before: ViewState, step: Step): Promise<StepResult> {
   const counters = session.counters();
   let acted;
   try {
@@ -235,7 +515,7 @@ async function perform(session, before, step) {
   return { after, outcome, blocked, reportedErrors };
 }
 
-async function screenshot(session, capture, name) {
+async function screenshot<S>(session: S, capture: Capture<S> | undefined, name: string) {
   if (!capture) return null;
   try {
     await capture(session, name);
@@ -245,8 +525,15 @@ async function screenshot(session, capture, name) {
   }
 }
 
-async function replay(openSession, candidate, capture, signal, deployed, protectedViews) {
-  let session;
+async function replay<S extends ExploreSession>(
+  openSession: ExploreOptions<S>['openSession'],
+  candidate: Observed,
+  capture: Capture<S> | undefined,
+  signal: AbortSignal | undefined,
+  deployed: boolean,
+  protectedViews: ReadonlySet<string> | null | undefined,
+): Promise<{ status: ReplayStatus; screenshot: string | null }> {
+  let session: S | undefined;
   try {
     signal?.throwIfAborted();
     session = await openSession(candidate.entry);
@@ -254,17 +541,16 @@ async function replay(openSession, candidate, capture, signal, deployed, protect
     noteReported(state, session, session.initialCounters, session.counters());
     if (startupBlock(session, deployed)) return { status: 'blocked', screenshot: null };
     let finding = findCandidate(null, state, undefined, undefined, protectedViews);
-    let promptIntent;
+    let promptIntent: Step | undefined;
     for (const { step, before, after } of candidate.prefix) {
       signal?.throwIfAborted();
       if (fingerprint(state) !== before) return { status: 'diverged', screenshot: null };
+      const recorded = step.control;
       const control =
-        step.control &&
+        recorded &&
         state.controls.find(
           (row) =>
-            sameControl(row, step.control) &&
-            row.state === step.control.state &&
-            row.expectation === step.control.expectation,
+            sameControl(row, recorded) && row.state === recorded.state && row.expectation === recorded.expectation,
         );
       if (step.control && !control) return { status: 'diverged', screenshot: null };
       const result = await perform(session, state, { ...step, control });
@@ -304,7 +590,7 @@ async function replay(openSession, candidate, capture, signal, deployed, protect
 // With `entries`, every listed screen is opened in turn and explored for `stepsPerEntry` decisions
 // (one browser session, re-opened only when a screen breaks it); each candidate replays from its screen.
 // `protectedViews` is set for anonymous runs only (see `loginOnlyViews`).
-export async function explore({
+export async function explore<S extends ExploreSession>({
   openSession,
   planner,
   steps = 12,
@@ -317,24 +603,25 @@ export async function explore({
   protectedViews,
   skipRoutes,
   coveredRoutes,
-}) {
+}: ExploreOptions<S>): Promise<ExploreResult> {
   const sweep = Array.isArray(entries) && entries.length > 0;
-  const segments = sweep
+  // Only the single segment of a non-sweep run has no entry; every sweep-only path below asserts it.
+  const segments: { entry: string | undefined; budget: number }[] = sweep
     ? entries.map((entry) => ({ entry, budget: stepsPerEntry }))
     : [{ entry: undefined, budget: steps }];
-  const trace = [];
-  const attempts = [];
-  const found = [];
-  const visits = new Map();
-  const coverage = [];
-  let prefix = [];
-  let currentEntry;
+  const trace: TraceRow[] = [];
+  const attempts: Attempt[] = [];
+  const found: Observed[] = [];
+  const visits = new Map<string, number>();
+  const coverage: CoverageRow[] = [];
+  let prefix: ReplayStep[] = [];
+  let currentEntry: string | undefined;
   let termination = sweep ? 'entries-complete' : 'step-budget';
   let rejections = 0;
   let used = 0;
-  let session;
-  let network;
-  let requests = [];
+  let session: S | undefined;
+  let network: RequestCounters | undefined;
+  let requests: RequestCount[] = [];
   const visitedViews = () => {
     const merged = new Map(memory?.views ?? []);
     for (const [view, count] of visits) merged.set(view, (merged.get(view) ?? 0) + count);
@@ -343,7 +630,7 @@ export async function explore({
       .slice(0, 40)
       .map(([view, count]) => ({ view, visits: count }));
   };
-  const record = async (finding, state, steps = []) => {
+  const record = async (finding: Finding, state: ViewState, steps: TraceRow[] = []) => {
     if (
       found.some(
         (item) =>
@@ -360,12 +647,13 @@ export async function explore({
       view: state.view,
       prefix: prefix.slice(),
       reproduction: { steps, capabilities: state.capabilities, surfaces: state.surfaces },
-      screenshot: await screenshot(session, capture, `01-observed-${number}.png`),
+      // A finding is only ever recorded while its session is open.
+      screenshot: await screenshot(session!, capture, `01-observed-${number}.png`),
     });
   };
   // Request logs are per browser; merge them so a reopened browser does not drop earlier screens.
-  const totals = new Map();
-  let seen = new Map();
+  const totals = new Map<string, number>();
+  let seen = new Map<string, number>();
   const logNow = () => new Map((session?.requestLog?.() ?? []).map(({ request, count }) => [request, count]));
   const collect = () => {
     if (!session) return;
@@ -383,7 +671,7 @@ export async function explore({
     seen = new Map();
   };
   // What a screen's own load and steps triggered, minus telemetry and static assets.
-  const issuesSince = (start) =>
+  const issuesSince = (start: Map<string, number>) =>
     [...logNow()]
       .filter(
         ([request, count]) => count > (start.get(request) ?? 0) && !/^external GET |^blocked-target$/.test(request),
@@ -404,18 +692,18 @@ export async function explore({
         break;
       }
       // Covered screens are not opened again this cycle, but other screens may still navigate through them.
-      const entryRoute = routePath(segment.entry);
+      const entryRoute = routePath(String(segment.entry));
       const skip =
         sweep && (skipRoutes?.get(entryRoute) ?? (coveredRoutes?.has(entryRoute) ? 'already-covered' : undefined));
       if (skip) {
-        coverage.push({ entry: segment.entry, view: null, steps: 0, outcome: skip });
+        coverage.push({ entry: segment.entry!, view: null, steps: 0, outcome: skip });
         continue;
       }
       currentEntry = segment.entry;
       prefix = [];
       let traceStart = trace.length;
-      let before;
-      let block;
+      let before: ViewState;
+      let block: 'policy-blocked' | 'read-failed' | null;
       let start = logNow();
       try {
         if (!session) {
@@ -426,7 +714,7 @@ export async function explore({
           block = startupBlock(session, deployed);
         } else {
           const counters = session.counters();
-          await session.goto(segment.entry);
+          await session.goto(segment.entry!);
           before = stateWithView(await session.observe());
           noteReported(before, session, counters, session.counters());
           block = loadBlock(counters, session.counters(), deployed);
@@ -438,12 +726,12 @@ export async function explore({
         }
         if (!sweep) throw error;
         coverage.push({
-          entry: segment.entry,
+          entry: segment.entry!,
           view: null,
           steps: 0,
           outcome: 'unavailable',
           // Harness step labels only (e.g. which wait timed out); never page content.
-          reason: String(error?.message ?? 'unavailable').slice(0, 120),
+          reason: String((error as Thrown)?.message ?? 'unavailable').slice(0, 120),
           issues: issuesSince(start),
         });
         await closeSession();
@@ -456,21 +744,21 @@ export async function explore({
           termination = block;
           break;
         }
-        coverage.push({ entry: segment.entry, view: entryView, steps: 0, outcome: block, issues: issuesSince(start) });
+        coverage.push({ entry: segment.entry!, view: entryView, steps: 0, outcome: block, issues: issuesSince(start) });
         continue;
       }
       const redirected = skipRoutes?.get(routePath(before.href));
       if (redirected) {
-        coverage.push({ entry: segment.entry, view: entryView, steps: 0, outcome: redirected });
+        coverage.push({ entry: segment.entry!, view: entryView, steps: 0, outcome: redirected });
         continue;
       }
       const baselineFinding = findCandidate(null, before, undefined, undefined, protectedViews);
       if (baselineFinding) await record(baselineFinding, before);
       let end = 'step-budget';
-      let reason;
+      let reason: string | undefined;
       let index = 0;
       let consecutiveRejections = 0;
-      let promptIntent;
+      let promptIntent: Step | undefined;
       while (index < segment.budget && used < steps) {
         if (budgeted(found) >= MAX_CANDIDATES) {
           end = 'candidate-budget';
@@ -492,7 +780,7 @@ export async function explore({
           end = 'no-controls';
           break;
         }
-        let decision;
+        let decision: PlannerDecision;
         try {
           decision = validateDecision(
             await planner(plannerView(before, available, trace, left, visitedViews())),
@@ -503,11 +791,11 @@ export async function explore({
             end = 'timeout';
             break;
           }
-          if (error?.code === 'PLANNER_UNAVAILABLE') {
+          if ((error as Thrown)?.code === 'PLANNER_UNAVAILABLE') {
             end = 'planner-failed';
             break;
           }
-          if (error?.code !== 'INVALID_OMP_DECISION') throw error;
+          if ((error as Thrown)?.code !== 'INVALID_OMP_DECISION') throw error;
           // A malformed reply never acts; it does not spend an exploration step.
           rejections += 1;
           consecutiveRejections += 1;
@@ -532,8 +820,8 @@ export async function explore({
             .filter(
               (item) => item.intent === control.intent && item.role === control.role && item.region === control.region,
             ).length;
-        const step = { action: decision.action, goal: decision.goal, control, occurrence };
-        const attempt = {
+        const step: Step = { action: decision.action, goal: decision.goal, control, occurrence };
+        const attempt: Attempt = {
           href: before.href,
           action: step.action,
           control,
@@ -541,7 +829,7 @@ export async function explore({
           blocked: false,
         };
         attempts.push(attempt);
-        let result;
+        let result: StepResult;
         try {
           result = await perform(session, before, step);
         } catch (error) {
@@ -553,7 +841,7 @@ export async function explore({
           // A screen that never settles after a step ends only that screen; the sweep goes on in a fresh browser.
           end = 'unavailable';
           // Harness step labels only (e.g. which wait timed out); never page content.
-          reason = String(error?.message ?? 'unavailable').slice(0, 120);
+          reason = String((error as Thrown)?.message ?? 'unavailable').slice(0, 120);
           break;
         }
         const { after, outcome, blocked, reportedErrors } = result;
@@ -578,12 +866,13 @@ export async function explore({
           // Keep the attempted control withheld, but start a clean reproduction path.
           try {
             const counters = session.counters();
-            await session.goto(segment.entry);
+            await session.goto(segment.entry!);
             const restored = stateWithView(await session.observe());
             const failure = loadBlock(counters, session.counters(), deployed);
-            const restoredExclusion = skipRoutes.get(routePath(restored.href));
+            const restoredExclusion = skipRoutes?.get(routePath(restored.href));
             if (failure || restoredExclusion) {
-              end = failure ?? restoredExclusion;
+              // One of the two is set here, so the fallback is never read.
+              end = failure ?? restoredExclusion ?? end;
               break;
             }
             before = restored;
@@ -620,7 +909,7 @@ export async function explore({
         break;
       }
       coverage.push({
-        entry: segment.entry,
+        entry: segment.entry!,
         view: entryView,
         steps: index,
         outcome: end,
@@ -639,7 +928,7 @@ export async function explore({
     await session?.close();
   }
 
-  const evidence = {
+  const evidence: ExploreResult = {
     status: 'no-candidates',
     termination,
     trace,
@@ -665,7 +954,9 @@ export async function explore({
       observed: candidate.screenshot,
       repeated: confirmation.screenshot,
     });
-    evidence.screenshots.push(...[candidate.screenshot, confirmation.screenshot].filter(Boolean));
+    evidence.screenshots.push(
+      ...[candidate.screenshot, confirmation.screenshot].filter((name): name is string => Boolean(name)),
+    );
   }
   if (evidence.candidates.length)
     evidence.status = evidence.candidates.some((item) => item.status === 'reproduced') ? 'reproduced' : 'suspected';
@@ -673,7 +964,7 @@ export async function explore({
 }
 
 const ENTRY_PATH = /^\/(?:[a-z0-9-]+(?:\/[a-z0-9-]+)*)?$/;
-const entryAllowed = (view) =>
+const entryAllowed = (view: string) =>
   ENTRY_PATH.test(view) &&
   view
     .split('/')
@@ -686,17 +977,22 @@ const entryAllowed = (view) =>
  * control intents/roles/regions and counts are read; no URL, text or screenshot.
  * Entries come only from runs with the same access, so an anonymous run never starts on a signed-in page.
  */
-export async function loadMemory(reportsDir, exclude, access = 'anonymous', scope) {
-  const tried = new Map();
-  const views = new Map();
-  const entries = new Map();
-  const entryViews = new Set();
+export async function loadMemory(
+  reportsDir: string,
+  exclude: string,
+  access = 'anonymous',
+  scope?: ResumeScope,
+): Promise<Memory> {
+  const tried = new Map<string, number>();
+  const views = new Map<string, number>();
+  const entries = new Map<string, number>();
+  const entryViews = new Set<string>();
   // Sweep coverage of the latest cycle only: a finished cycle starts over (see `sweepScope`).
-  let coveredEntries = new Set();
+  let coveredEntries = new Set<string>();
   let sweepCycle = 0;
   if (scope && !scope.appSha) return { tried, views, entries, entryViews, coveredEntries, sweepCycle };
   const names = await readdir(reportsDir).catch(() => []);
-  const runs = [];
+  const runs: { file: string; at: number }[] = [];
   for (const name of names) {
     if (name === exclude) continue;
     const file = path.join(reportsDir, name, 'result.json');
@@ -705,7 +1001,7 @@ export async function loadMemory(reportsDir, exclude, access = 'anonymous', scop
   }
   runs.sort((a, b) => b.at - a.at);
   for (const { file } of runs.slice(0, MEMORY_RUNS)) {
-    let report;
+    let report: StoredReport | null;
     try {
       report = JSON.parse(await readFile(file, 'utf8'));
     } catch {
@@ -727,7 +1023,10 @@ export async function loadMemory(reportsDir, exclude, access = 'anonymous', scop
       report.status !== 'harness-error' &&
       Array.isArray(report.coveredEntries)
     ) {
-      const cycle = Number.isSafeInteger(report.sweepCycle) && report.sweepCycle > 0 ? report.sweepCycle : 0;
+      const cycle =
+        typeof report.sweepCycle === 'number' && Number.isSafeInteger(report.sweepCycle) && report.sweepCycle > 0
+          ? report.sweepCycle
+          : 0;
       if (cycle > sweepCycle) {
         sweepCycle = cycle;
         coveredEntries = new Set();
@@ -756,9 +1055,12 @@ export async function loadMemory(reportsDir, exclude, access = 'anonymous', scop
 }
 
 /** Least-used static view (literal safe route, never a masked `:page`) reached earlier, `/` included. */
-export function chooseEntry(memory, random = Math.random) {
+export function chooseEntry(
+  memory: Pick<Memory, 'entries'> & Partial<Pick<Memory, 'entryViews'>>,
+  random: () => number = Math.random,
+) {
   const options = new Set(['/', ...(memory.entryViews ?? [])]);
-  const ranked = [...options].map((view) => [view, memory.entries.get(view) ?? 0]);
+  const ranked = [...options].map((view): [string, number] => [view, memory.entries.get(view) ?? 0]);
   const least = Math.min(...ranked.map(([, count]) => count));
   const pool = ranked.filter(([, count]) => count === least).map(([view]) => view);
   return pool[Math.floor(random() * pool.length)];
@@ -769,8 +1071,11 @@ export function chooseEntry(memory, random = Math.random) {
  * screens and unresolved `:param` templates are skipped. Anonymous runs also open the signed-in
  * screens, so their login guard is reviewed too.
  */
-export async function screenEntries(access, file = new URL('./screens/web.json', import.meta.url)) {
-  const { screens } = JSON.parse(await readFile(file, 'utf8'));
+export async function screenEntries(
+  access: string | undefined,
+  file: URL | string = new URL('./screens/web.json', import.meta.url),
+) {
+  const { screens } = JSON.parse(await readFile(file, 'utf8')) as ScreenCatalog;
   const paths = screens
     .filter(
       (screen) =>
@@ -786,15 +1091,16 @@ export async function screenEntries(access, file = new URL('./screens/web.json',
   return [...new Set(paths)];
 }
 
-const isPublic = (screens, path) => screens.find((screen) => screen.path === path)?.access === 'public';
+const isPublic = (screens: ScreenCatalog['screens'], path: string) =>
+  screens.find((screen) => screen.path === path)?.access === 'public';
 
 /**
  * Route shapes of the catalogued screens marked `access: "login"`. An anonymous visit to one must end
  * in the login flow. A shape that a public screen shares is dropped, so a public screen is never flagged.
  */
-export async function loginOnlyViews(file = new URL('./screens/web.json', import.meta.url)) {
-  const { screens } = JSON.parse(await readFile(file, 'utf8'));
-  const shapes = (access) =>
+export async function loginOnlyViews(file: URL | string = new URL('./screens/web.json', import.meta.url)) {
+  const { screens } = JSON.parse(await readFile(file, 'utf8')) as ScreenCatalog;
+  const shapes = (access: string) =>
     screens
       .filter(
         (screen) =>
@@ -808,9 +1114,10 @@ export async function loginOnlyViews(file = new URL('./screens/web.json', import
   return new Set(shapes('login').filter((view) => !open.has(view)));
 }
 
-async function outputDirectory(checkout, relative) {
+async function outputDirectory(checkout: string, relative: string) {
   const directory = path.resolve(checkout, relative);
-  const inside = (value) => value && value !== '..' && !value.startsWith(`..${path.sep}`) && !path.isAbsolute(value);
+  const inside = (value: string) =>
+    value && value !== '..' && !value.startsWith(`..${path.sep}`) && !path.isAbsolute(value);
   const rel = path.relative(checkout, directory);
   if (path.isAbsolute(relative) || !inside(rel)) throw new Error('--out must be relative to the checkout');
   const ignored = spawnSync('git', ['check-ignore', '-q', '--', rel], {
@@ -837,7 +1144,7 @@ async function outputDirectory(checkout, relative) {
   return directory;
 }
 
-export async function stageRelease(origin, signal) {
+export async function stageRelease(origin: string, signal: AbortSignal) {
   try {
     const response = await fetch(new URL('/api/health', origin), {
       redirect: 'error',
@@ -845,7 +1152,7 @@ export async function stageRelease(origin, signal) {
       signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
     });
     if (response.ok) {
-      const { status, service, environment, release } = await response.json();
+      const { status, service, environment, release } = (await response.json()) as Record<string, unknown>;
       if (
         status === 'ok' &&
         service === 'koin-web' &&
@@ -862,8 +1169,8 @@ export async function stageRelease(origin, signal) {
 }
 
 /** Open-issue routes are excluded everywhere: neither opened nor navigated to. */
-function issueExclusions(value) {
-  const skips = new Map();
+function issueExclusions(value: string) {
+  const skips = new Map<string, string>();
   for (const entry of value.split('\n')) if (entryAllowed(entry)) skips.set(entry, 'open-issue');
   return skips;
 }
@@ -873,7 +1180,11 @@ function issueExclusions(value) {
  * attempted, the next cycle starts empty so later runs keep exploring (the planner still prefers
  * controls that earlier runs pressed least).
  */
-export function sweepScope(entries, memory, openIssues) {
+export function sweepScope(
+  entries: string[],
+  memory: Pick<Memory, 'coveredEntries' | 'sweepCycle'>,
+  openIssues: ReadonlyMap<string, string>,
+): SweepScope {
   const covered = memory.coveredEntries;
   const finished = entries.every((entry) => covered.has(entry) || openIssues.has(routePath(entry)));
   return finished ? { cycle: memory.sweepCycle + 1, covered: new Set() } : { cycle: memory.sweepCycle, covered };
@@ -882,7 +1193,11 @@ export function sweepScope(entries, memory, openIssues) {
 /** Entries this cycle attempted: everything but exclusions, interrupted runs and partial step budgets. */
 const UNATTEMPTED = new Set(['already-covered', 'open-issue', 'planner-failed', 'timeout', 'candidate-budget']);
 
-export function completedSweepEntries(previous, coverage, stepsPerEntry) {
+export function completedSweepEntries(
+  previous: Iterable<string>,
+  coverage: Pick<CoverageRow, 'entry' | 'outcome' | 'steps'>[],
+  stepsPerEntry: number,
+) {
   const completed = new Set(previous);
   for (const { entry, outcome, steps } of coverage) {
     if (UNATTEMPTED.has(outcome) || (outcome === 'step-budget' && steps !== stepsPerEntry)) continue;
@@ -909,7 +1224,7 @@ async function main() {
   const stepsPerEntry = Number(values['steps-per-entry']);
   // `--screen` narrows the sweep to catalogued paths, e.g. to recheck one finding.
   const catalogued = values['all-screens'] ? await screenEntries(values.access) : undefined;
-  const entries = values.screen ? catalogued?.filter((entry) => values.screen.includes(entry)) : catalogued;
+  const entries = values.screen ? catalogued?.filter((entry) => values.screen?.includes(entry)) : catalogued;
   const steps =
     values.steps === undefined
       ? entries
@@ -942,24 +1257,25 @@ async function main() {
   const identity = await beginScreenRun(checkout);
   const outDir = await outputDirectory(checkout, values.out);
   const issueRoutes = process.env.KOIN_QA_ISSUE_ROUTES;
-  const scheduled = deployed && entries?.length > 0 && !values.screen && issueRoutes !== undefined;
+  const scheduled =
+    deployed && entries !== undefined && entries.length > 0 && !values.screen && issueRoutes !== undefined;
   let deployedSha = deployed ? await stageRelease(origin, signal) : null;
   const scope = scheduled ? { appSha: deployedSha, viewport: values.viewport, stepsPerEntry } : undefined;
   const memory = await loadMemory(path.dirname(outDir), path.basename(outDir), values.access, scope);
   const skipRoutes = scheduled ? issueExclusions(issueRoutes) : undefined;
-  const sweep = scheduled ? sweepScope(entries, memory, skipRoutes) : undefined;
+  const sweep = scheduled && skipRoutes ? sweepScope(entries, memory, skipRoutes) : undefined;
   const coveredRoutes = sweep ? new Set([...sweep.covered].map(routePath)) : undefined;
   const entry = entries ? entries[0] : chooseEntry(memory);
   const startedAt = new Date().toISOString();
   const webDir = path.join(checkout, 'apps', 'web');
-  let runtime;
-  let server;
-  let result;
+  let runtime: string | undefined;
+  let server: ChildProcess | undefined;
+  let result: (ExploreResult & { phase?: undefined }) | HarnessFailure;
   let phase = 'stage-setup';
   let modelCalls = 0;
   let modelDecisions = 0;
-  let plannerFailure;
-  let loginFailure;
+  let plannerFailure: string | undefined;
+  let loginFailure: string | undefined;
   // The local preview gates credential POSTs with a private nonce; deployed Stage has no proxy to gate.
   const loginToken = authenticated && !deployed ? randomBytes(32).toString('hex') : undefined;
   try {
@@ -976,7 +1292,7 @@ async function main() {
     const openSession = (entryPath = entry) =>
       openBrowserSession({
         origin,
-        viewport: values.viewport,
+        viewport: values.viewport as Viewport,
         signal,
         loginToken,
         credentials: authenticated,
@@ -989,13 +1305,15 @@ async function main() {
                   await signInDeployedStage(context, (label, test) => waitFor(label, test, 18_000, lifetime));
                 } catch (error) {
                   // Harness step labels plus the app's own path/toast text; never form values.
-                  loginFailure = String(error?.message ?? 'login failed').slice(0, 240);
+                  loginFailure = String((error as Thrown)?.message ?? 'login failed').slice(0, 240);
                   throw error;
                 }
               }
             : undefined
           : async (context, lifetime) => {
-              const screens = authenticated ? [{ access: 'authenticated', id: 'stage-session', path: '/setting' }] : [];
+              const screens: StageScreen[] = authenticated
+                ? [{ access: 'authenticated', id: 'stage-session', path: '/setting' }]
+                : [];
               const { findings } = await stagePreflight(context, screens, (label, test) =>
                 waitFor(label, test, 18_000, lifetime),
               );
@@ -1022,9 +1340,9 @@ async function main() {
               'Invalid OMP gateway framing',
               'Planner response exceeded its bound',
               'OMP decision rejected',
-            ].find((message) => message === error?.message) ?? 'OMP did not complete the request';
+            ].find((message) => message === (error as Thrown)?.message) ?? 'OMP did not complete the request';
           // A rejected shape is retried by the explorer; an unavailable provider ends the run with its evidence.
-          if (error?.code === 'INVALID_OMP_DECISION' || signal.aborted) throw error;
+          if ((error as Thrown)?.code === 'INVALID_OMP_DECISION' || signal.aborted) throw error;
           throw Object.assign(new Error(plannerFailure), { code: 'PLANNER_UNAVAILABLE' });
         }
       },
@@ -1061,8 +1379,8 @@ async function main() {
     if (runtime) await rm(runtime, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
   const coveredEntries =
-    scheduled && deployedSha && result.status !== 'harness-error'
-      ? completedSweepEntries(sweep.covered, result.coverage, stepsPerEntry)
+    scheduled && sweep && deployedSha && result.status !== 'harness-error'
+      ? completedSweepEntries(sweep.covered, result.coverage ?? [], stepsPerEntry)
       : undefined;
   const report = {
     ...identity,
@@ -1071,7 +1389,7 @@ async function main() {
     viewport: values.viewport,
     entry: entries ? null : entry,
     ...(entries ? { mode: 'all-screens', screens: entries.length, stepsPerEntry } : {}),
-    ...(coveredEntries ? { coveredEntries, sweepCycle: sweep.cycle } : {}),
+    ...(coveredEntries ? { coveredEntries, sweepCycle: sweep?.cycle } : {}),
     memoryRuns: [...memory.entries.values()].reduce((sum, count) => sum + count, 0),
     modelCalls,
     modelDecisions,

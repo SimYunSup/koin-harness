@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import type { ControlRow } from './web-explore-browser.ts';
 
 export const DEPLOYED_STAGE = 'https://stage.koreatech.in';
 export const LOGIN_PATH = '/api/v2/web/auth/login';
@@ -6,7 +7,27 @@ export const REAUTH_PATH = '/api/user/check/password';
 export const LOGIN_HEADER = 'x-koin-harness-login';
 const READ_METHODS = new Set(['GET', 'HEAD']);
 
-export function requestDisposition({ request, resourceType, frameId }, { origin, mainFrame, permittedPath }) {
+/** What the request policy decides for one paused request. */
+export type RequestDisposition = 'navigation' | 'external' | 'credential' | 'background' | 'mutation' | 'read';
+
+/** The part of a paused CDP request (`Fetch.requestPaused`) the policy reads. */
+export interface PolicyRequest {
+  request: { url: string; method: string };
+  resourceType: string;
+  frameId: string;
+}
+
+export interface RequestPolicy {
+  origin: string;
+  mainFrame: string;
+  /** Path of the one credential POST the harness itself is sending right now, if any. */
+  permittedPath?: string;
+}
+
+export function requestDisposition(
+  { request, resourceType, frameId }: PolicyRequest,
+  { origin, mainFrame, permittedPath }: RequestPolicy,
+): RequestDisposition {
   const url = URL.parse(request.url);
   const document = resourceType === 'Document';
   if (
@@ -54,7 +75,7 @@ export function requestDisposition({ request, resourceType, frameId }, { origin,
 
 // This is an intent vocabulary, not a route or action catalog. A label can name a
 // planner control only when the UI itself exposes that exact visible/static name.
-export const LABELS = {
+export const LABELS: Record<string, string[]> = {
   home: ['홈', 'Home', 'KOIN', '코인'],
   menu: ['메뉴', '메뉴 버튼', '전체 메뉴', 'Menu'],
   school: ['학교생활', '캠퍼스', '학교생활 가이드', '교내시설', '캠퍼스 정보'],
@@ -94,9 +115,57 @@ export const LABELS = {
   back: ['뒤로', '뒤로가기', '뒤로가기 버튼', 'Back'],
   close: ['닫기', '닫기 버튼', '취소', 'Close', 'Cancel'],
 };
-export const ACTIONS = ['click', 'back', 'scroll-down', 'scroll-up', 'confirm-auth', 'stop'];
-export const GOALS = ['navigate', 'inspect', 'compare-options', 'return', 'look-for-controls', 'done'];
-const GOALS_FOR_ACTION = {
+export type PlannerAction = 'click' | 'back' | 'scroll-down' | 'scroll-up' | 'confirm-auth' | 'stop';
+export type PlannerGoal = 'navigate' | 'inspect' | 'compare-options' | 'return' | 'look-for-controls' | 'done';
+
+/** A control as the planner sees it: no selector, text or URL. */
+export interface PlannerControl extends Pick<ControlRow, 'role' | 'intent' | 'region' | 'state' | 'expectation'> {
+  id: number;
+  repeated: boolean;
+  tried: number;
+}
+
+/** What may be chosen right now. */
+export interface PlannerChoices {
+  controls: PlannerControl[];
+  actions: PlannerAction[];
+}
+
+/** One earlier step, reduced to what the planner may read. */
+export interface PlannerMove {
+  action: PlannerAction;
+  goal: PlannerGoal;
+  intent: string | null;
+  from: string;
+  to: string | null;
+  outcome: string;
+}
+
+export interface VisitedView {
+  view: string;
+  visits: number;
+}
+
+export interface PlannerView extends PlannerChoices {
+  view: string;
+  capabilities: string[];
+  recent: PlannerMove[];
+  visitedViews: VisitedView[];
+  stepsLeft: number;
+}
+
+/** A planner reply. The fields are only what the planner claims until `validateDecision` has checked them. */
+export interface PlannerDecision {
+  action: PlannerAction;
+  control: number;
+  goal: PlannerGoal;
+}
+
+export type Planner = (view: PlannerView) => PlannerDecision | Promise<PlannerDecision>;
+
+export const ACTIONS: PlannerAction[] = ['click', 'back', 'scroll-down', 'scroll-up', 'confirm-auth', 'stop'];
+export const GOALS: PlannerGoal[] = ['navigate', 'inspect', 'compare-options', 'return', 'look-for-controls', 'done'];
+const GOALS_FOR_ACTION: Record<PlannerAction, PlannerGoal[]> = {
   click: ['navigate', 'inspect', 'compare-options', 'return'],
   'confirm-auth': ['navigate', 'inspect'],
   back: ['return'],
@@ -105,7 +174,13 @@ const GOALS_FOR_ACTION = {
   stop: ['done'],
 };
 
-export function plannerView(state, available, trace, stepsLeft, visitedViews = []) {
+export function plannerView(
+  state: Pick<PlannerView, 'view' | 'capabilities'>,
+  available: PlannerChoices,
+  trace: PlannerMove[],
+  stepsLeft: number,
+  visitedViews: VisitedView[] = [],
+): PlannerView {
   return {
     view: state.view,
     controls: available.controls.map(({ id, role, intent, region, state, expectation, repeated, tried }) => ({
@@ -128,7 +203,10 @@ export function plannerView(state, available, trace, stepsLeft, visitedViews = [
   };
 }
 
-export function validateDecision(decision, available) {
+export function validateDecision(
+  decision: PlannerDecision | null,
+  available: { actions: PlannerAction[]; controls: { id: number }[] },
+): PlannerDecision {
   if (
     decision === null ||
     typeof decision !== 'object' ||
@@ -146,8 +224,41 @@ export function validateDecision(decision, available) {
 
 const RESPONSE_LIMIT = 64 * 1024;
 const PLANNER_TIMEOUT = 45_000;
-function ompResponse(body, { signal, executable = 'omp' }) {
-  return new Promise((resolve, reject) => {
+
+/** The `/v1/responses` body sent through the OMP gateway. */
+export interface PlannerRequest {
+  model: string;
+  store: boolean;
+  max_output_tokens: number;
+  reasoning: { effort: string };
+  instructions: string;
+  input: string;
+  text: { format: { type: string; name: string; strict: boolean; schema: object } };
+}
+
+/** The parts of the gateway's `/v1/responses` reply that are checked before a decision is read. */
+export interface PlannerResponse {
+  status?: string;
+  model?: string;
+  output?: { type: string; content?: { type: string; text: string }[] }[];
+}
+
+export interface PlannerRequestOptions {
+  signal: AbortSignal;
+  executable?: string;
+}
+
+export type PlannerRequester = (body: PlannerRequest, options: PlannerRequestOptions) => Promise<PlannerResponse>;
+
+export interface PlannerOptions {
+  model: string | undefined;
+  signal?: AbortSignal;
+  executable?: string;
+  request?: PlannerRequester;
+}
+
+function ompResponse(body: PlannerRequest, { signal, executable = 'omp' }: PlannerRequestOptions) {
+  return new Promise<PlannerResponse>((resolve, reject) => {
     // OMP owns the saved login. Never pass API keys, Stage credentials, or process stdout through.
     const env = Object.fromEntries(
       Object.entries(process.env).filter(([key]) =>
@@ -165,8 +276,8 @@ function ompResponse(body, { signal, executable = 'omp' }) {
     });
     let size = 0;
     let oversized = false;
-    const chunks = [];
-    child.stdout.on('data', (chunk) => {
+    const chunks: Buffer[] = [];
+    child.stdout.on('data', (chunk: Buffer) => {
       size += chunk.length;
       if (size > RESPONSE_LIMIT) {
         oversized = true;
@@ -181,7 +292,7 @@ function ompResponse(body, { signal, executable = 'omp' }) {
         if (code !== 0) throw new Error('OMP planner process failed');
         const [ready, reply, extra] = Buffer.concat(chunks).toString('utf8').trim().split('\n');
         if (extra !== undefined || JSON.parse(ready).ready !== true) throw new Error('Invalid OMP gateway framing');
-        const response = JSON.parse(reply);
+        const response = JSON.parse(reply) as { id?: number; status?: number; body?: PlannerResponse };
         if (response.id !== 1 || response.status !== 200 || !response.body)
           throw new Error('OMP planner request failed');
         resolve(response.body);
@@ -193,10 +304,10 @@ function ompResponse(body, { signal, executable = 'omp' }) {
   });
 }
 
-export function createPlanner({ model, signal, executable, request = ompResponse }) {
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,99}$/.test(model ?? ''))
+export function createPlanner({ model, signal, executable, request = ompResponse }: PlannerOptions) {
+  if (!model || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,99}$/.test(model))
     throw new Error('WEB_EXPLORE_MODEL must be an explicit provider/model from the OMP login');
-  return async (view) => {
+  return async (view: PlannerView): Promise<PlannerDecision> => {
     const deadline = AbortSignal.timeout(PLANNER_TIMEOUT);
     const reply = await request(
       {
@@ -242,15 +353,16 @@ export function createPlanner({ model, signal, executable, request = ompResponse
     )
       throw new Error('Planner did not supply a decision');
     try {
-      const choice = JSON.parse(messages[0].content[0].text);
+      const choice = JSON.parse(messages[0].content[0].text) as Pick<PlannerDecision, 'action' | 'control'> | null;
       if (!choice || typeof choice !== 'object' || Object.keys(choice).sort().join(',') !== 'action,control')
         throw new Error('Invalid OMP planner decision shape');
       const { action, control } = choice;
       const expectation = action === 'click' && view.controls.find(({ id }) => id === control)?.expectation;
+      const inspected: readonly (string | false | undefined)[] = ['expand', 'collapse', 'dialog'];
       const goal =
         expectation === 'select'
           ? 'compare-options'
-          : ['expand', 'collapse', 'dialog'].includes(expectation)
+          : inspected.includes(expectation)
             ? 'inspect'
             : GOALS_FOR_ACTION[action]?.[0];
       return validateDecision({ action, control, goal }, view);

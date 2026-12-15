@@ -1,10 +1,101 @@
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DEPLOYED_STAGE, LOGIN_HEADER, LOGIN_PATH, REAUTH_PATH } from './web-explore-policy.ts';
+import type { CdpClient, Page } from './web-scenario.ts';
+import type { Screen } from './web-suite.ts';
+
+export interface StageConfigOptions {
+  readOnly?: boolean;
+  readinessPath?: string;
+  allowLogin?: boolean;
+}
+
+/** Runs the click that submits a credential form; the explorer wraps it to permit that one POST. */
+export type CredentialSubmit = (submit: () => Promise<unknown>) => Promise<unknown>;
+
+/** The browser handles the Stage sign-in steps need. */
+export interface StageContext {
+  cdp: Pick<CdpClient, 'send'>;
+  page: {
+    evaluate: Page['evaluate'];
+    click(description: string, locator: string): Promise<unknown>;
+  };
+  origin: string;
+  submitStageLogin?: CredentialSubmit;
+  submitStageReauth?: CredentialSubmit;
+}
+
+/** Resolves once `probe` is truthy. Callers bind their own timeout and abort signal. */
+export type StageWaitFor = (description: string, probe: () => Promise<unknown>) => Promise<unknown>;
+
+export type StageScreen = Pick<Screen, 'id' | 'path' | 'access'>;
+
+export type StageBlocker = 'stage-origin-unverified' | 'missing-stage-credentials' | 'stage-login-unavailable';
+
+/** Route parameters the Stage fixture account must be able to bind. */
+export type FixtureKey = 'postId' | 'userId' | 'shopId' | 'ownReviewId' | 'otherReviewId';
+export type FixtureBindings = Partial<Record<FixtureKey, number>>;
+export type FixtureDependency =
+  | 'joined-callvan-post'
+  | 'second-callvan-participant'
+  | 'fixture-shop'
+  | 'account-owned-review'
+  | 'reportable-other-review';
+
+export interface StageFindings {
+  stageOrigin: 'verified' | 'unverified';
+  login: 'not-requested' | 'verified' | StageBlocker;
+  fixtures: Partial<Record<FixtureDependency, 'not-checked' | 'verified' | 'unavailable'>>;
+}
+
+/** A protected screen's concrete route, or the prerequisite that keeps it from being opened. */
+export type StageRoute =
+  | { path: string; blocked?: undefined }
+  | { blocked: StageBlocker | FixtureDependency; path?: undefined };
+
+export interface StagePreflight {
+  findings: StageFindings;
+  routes: Map<string, StageRoute>;
+}
+
+/** Page region to capture, in CSS pixels of the whole document. */
+export interface Clip {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+}
+
+export interface PasswordPrompt {
+  field: HTMLInputElement;
+  submit: HTMLButtonElement;
+}
+
+interface CallvanPost {
+  id: number;
+  is_joined?: boolean;
+  current_participants: number;
+}
+
+interface CallvanDetail {
+  id: number;
+  participants?: { is_me?: boolean; user_id: number }[];
+}
+
+interface ShopReview {
+  is_mine?: boolean;
+  is_reported?: boolean;
+  review_id: number;
+}
 
 // Verify the actual Worker binding before any credential-bearing request. Keep the
 // app's real gateway, transport, credential checks and session cookies unchanged.
-export async function stageConfig(directory, webDir, { readOnly = false, readinessPath, allowLogin = false } = {}) {
+export async function stageConfig(
+  directory: string,
+  webDir: string,
+  { readOnly = false, readinessPath, allowLogin = false }: StageConfigOptions = {},
+): Promise<string> {
   const file = path.join(directory, 'vite.config.mjs');
   const app = path.relative(directory, path.join(webDir, 'vite.config.ts')).replaceAll('\\', '/');
   const target = path.join(webDir, 'src/utils/ssr/apiTarget.ts').replaceAll('\\', '/');
@@ -81,15 +172,21 @@ const childKeys = new Set(
     ' ',
   ),
 );
-export function screenChildEnv(source = process.env) {
+export function screenChildEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(source).filter(([key]) => childKeys.has(key.toUpperCase())));
 }
 
-const bySelector = (selector) => `() => document.querySelector(${JSON.stringify(selector)})`;
-const button = (label) =>
+const bySelector = (selector: string | null) => `() => document.querySelector(${JSON.stringify(selector)})`;
+const button = (label: string) =>
   `() => [...document.querySelectorAll('button')].find(b => b.textContent.trim() === ${JSON.stringify(label)} && b.getClientRects().length)`;
 
-async function enterField({ cdp, page, origin }, selector, value, allowedPath, locator = bySelector(selector)) {
+async function enterField(
+  { cdp, page, origin }: StageContext,
+  selector: string | null,
+  value: string | undefined,
+  allowedPath?: string,
+  locator = bySelector(selector),
+) {
   await page.click('stage account field', locator);
   if (
     !(await page.evaluate(
@@ -102,18 +199,18 @@ async function enterField({ cdp, page, origin }, selector, value, allowedPath, l
   await cdp.send('Input.insertText', { text: value });
 }
 
-async function proveAnonymousStage(context, waitFor) {
+async function proveAnonymousStage(context: StageContext, waitFor: StageWaitFor) {
   const { cdp, page, origin } = context;
   if (origin !== 'http://localhost:3000' || process.env.AUTOFIX_OFFLINE_SMOKE === '1') return false;
   await cdp.send('Page.navigate', { url: `${origin}/auth?redirect=/setting` });
   await waitFor('local preview origin', () => page.evaluate(`location.origin === ${JSON.stringify(origin)}`));
-  return page.evaluate(`location.origin === ${JSON.stringify(origin)} &&
+  return page.evaluate<boolean>(`location.origin === ${JSON.stringify(origin)} &&
     fetch('/api/v2/web/auth/session', {cache:'no-store', redirect:'error', signal:AbortSignal.timeout(10000)}).then(async r =>
       r.status === 200 && r.headers.get('X-Harness-Stage-Origin') === 'https://api.stage.koreatech.in' &&
       (await r.json()).authenticated === false)`);
 }
 
-async function signIn(context, waitFor) {
+async function signIn(context: StageContext, waitFor: StageWaitFor) {
   const { page, origin, submitStageLogin = (submit) => submit() } = context;
   await waitFor('hydrated stage login form', () =>
     page.evaluate(
@@ -136,27 +233,29 @@ async function signIn(context, waitFor) {
         `JSON.stringify({path: location.pathname, login: performance.getEntriesByType('resource').filter(e => new URL(e.name).pathname.startsWith('/api/v2/web/auth/')).map(e => new URL(e.name).pathname.slice(17) + ':' + e.responseStatus), toast: [...document.querySelectorAll('[role=status],[role=alert],.Toastify__toast,[class*=toast]')].map(n => n.textContent.trim()).filter(Boolean).join(' | ').slice(0, 80)})`,
       )
       .catch(() => null);
-    throw new Error(`${error.message}${where ? ` ${where}` : ''}`);
+    throw new Error(`${(error as Error).message}${where ? ` ${where}` : ''}`);
   }
   if (!(await authenticated(page, origin))) throw new Error('Stage session was not authenticated after login');
 }
 
 /** Deployed Stage login through the app's own form; the harness permits only that one credential POST. */
-export async function signInDeployedStage(context, waitFor) {
+export async function signInDeployedStage(context: StageContext, waitFor: StageWaitFor): Promise<void> {
   const { cdp, origin } = context;
   if (origin !== DEPLOYED_STAGE || !loginId || !password)
     throw new Error('Deployed Stage credentials are not configured');
-  const { errorText } = await cdp.send('Page.navigate', { url: `${origin}/auth?redirect=/setting` });
+  const { errorText } = await cdp.send<{ errorText?: string }>('Page.navigate', {
+    url: `${origin}/auth?redirect=/setting`,
+  });
   if (errorText) throw new Error('Stage login page could not be opened');
   await signIn(context, waitFor);
 }
 
-export function authenticated(page, origin = 'http://localhost:3000') {
+export function authenticated(page: Pick<Page, 'evaluate'>, origin = 'http://localhost:3000'): Promise<boolean> {
   if (origin !== 'http://localhost:3000' && origin !== DEPLOYED_STAGE) return Promise.resolve(false);
   // The local preview additionally proves its transport reached the Stage API.
   const proof =
     origin === DEPLOYED_STAGE ? '' : `r.headers.get('X-Harness-Stage-Origin') === 'https://api.stage.koreatech.in' && `;
-  return page.evaluate(
+  return page.evaluate<boolean>(
     `location.origin === ${JSON.stringify(origin)} && fetch('/api/v2/web/auth/session', {cache:'no-store', redirect:'error', signal:AbortSignal.timeout(10000)}).then(async r =>
       r.status === 200 && ${proof}(await r.json()).authenticated === true)`,
   );
@@ -166,14 +265,14 @@ const CURRENT_PASSWORD = 'input[type=password][placeholder="비밀번호를 입�
 
 // The app's existing prompt uses an aria-hidden backdrop. Verify the visual
 // hit points, field and confirm button in the same prompt, not an ARIA role.
-export function currentPasswordPrompt(origin, selector) {
+export function currentPasswordPrompt(origin: string, selector: string): PasswordPrompt | null {
   if (location.origin !== origin) return null;
-  const visible = (node) => {
+  const visible = (node: Element) => {
     const rect = node.getBoundingClientRect();
     if (rect.width < 3 || rect.height < 3) return false;
     return node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
   };
-  const matches = [...document.querySelectorAll(selector)].filter(
+  const matches = [...document.querySelectorAll<HTMLInputElement>(selector)].filter(
     (field) => visible(field) && !field.form && !field.disabled && field.autocomplete !== 'new-password',
   );
   if (matches.length !== 1) return null;
@@ -190,16 +289,16 @@ export function currentPasswordPrompt(origin, selector) {
     )
   )
     return null;
-  const buttons = [...controls.querySelectorAll('button[type=button]')].filter(
+  const buttons = [...controls!.querySelectorAll<HTMLButtonElement>('button[type=button]')].filter(
     (node) => !node.disabled && node.textContent.trim() === '확인하기' && visible(node),
   );
   return buttons.length === 1 ? { field, submit: buttons[0] } : null;
 }
 
-export const passwordPromptExpression = (origin) =>
+export const passwordPromptExpression = (origin: string): string =>
   `(${currentPasswordPrompt})(...${JSON.stringify([origin, CURRENT_PASSWORD])})`;
 
-export async function confirmStagePassword(context, waitFor) {
+export async function confirmStagePassword(context: StageContext, waitFor: StageWaitFor): Promise<void> {
   const { origin, page, submitStageReauth } = context;
   const prompt = passwordPromptExpression(origin);
   if (
@@ -216,7 +315,7 @@ export async function confirmStagePassword(context, waitFor) {
 
 // Reauthentication is an application navigation: the password confirmation is deliberately
 // not persisted across hard reloads. Never replace it by writing Zustand or browser storage.
-export async function openProfile(context, waitFor) {
+export async function openProfile(context: StageContext, waitFor: StageWaitFor): Promise<void> {
   const { cdp, page, origin } = context;
   await cdp.send('Page.navigate', { url: `${origin}/setting` });
   await page.click('authenticated profile settings', button('프로필'));
@@ -229,11 +328,11 @@ export async function openProfile(context, waitFor) {
 
 // Runs in the signed-in browser once. Return only route bindings (ephemeral positive IDs).
 // Never serialize a response, participant, review or resolved URL into an artifact.
-async function fixtureBindings(templates, postId, shopId) {
+async function fixtureBindings(templates: string[], postId: number | null | undefined, shopId: number) {
   if (location.origin !== 'http://localhost:3000') throw new Error('Unexpected preview origin');
-  const needed = (key) => templates.some((template) => template.includes(`:${key}`));
-  const id = (v) => Number.isSafeInteger(v) && v > 0;
-  const get = async (path) => {
+  const needed = (key: FixtureKey) => templates.some((template) => template.includes(`:${key}`));
+  const id = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) > 0;
+  const get = async <Body>(path: string): Promise<Body | null> => {
     try {
       const response = await fetch(`/api${path}`, {
         cache: 'no-store',
@@ -245,14 +344,14 @@ async function fixtureBindings(templates, postId, shopId) {
       return null;
     }
   };
-  const bindings = {};
+  const bindings: FixtureBindings = {};
   if (needed('postId')) {
     if (postId === null) {
-      const { posts } = (await get('/callvan?joined=true&page=1&limit=50')) ?? {};
+      const { posts } = (await get<{ posts?: CallvanPost[] }>('/callvan?joined=true&page=1&limit=50')) ?? {};
       const joined = Array.isArray(posts) ? posts.filter((p) => p?.is_joined === true && id(p.id)) : [];
       postId = (needed('userId') ? (joined.find((p) => p.current_participants > 1) ?? joined[0]) : joined[0])?.id;
     }
-    const detail = id(postId) ? await get(`/callvan/posts/${postId}`) : null;
+    const detail = id(postId) ? await get<CallvanDetail>(`/callvan/posts/${postId}`) : null;
     if (
       detail?.id === postId &&
       Array.isArray(detail?.participants) &&
@@ -263,14 +362,15 @@ async function fixtureBindings(templates, postId, shopId) {
       if (other && needed('userId')) bindings.userId = other.user_id;
     }
   }
-  if (needed('shopId') && id(shopId) && (await get(`/shops/${shopId}`))?.id === shopId) {
+  if (needed('shopId') && id(shopId) && (await get<{ id: number }>(`/shops/${shopId}`))?.id === shopId) {
     bindings.shopId = shopId;
     for (const [key, own] of [
       ['ownReviewId', true],
       ['otherReviewId', false],
-    ]) {
+    ] as const) {
       if (!needed(key)) continue;
-      const { reviews } = (await get(`/shops/${shopId}/reviews${own ? '/me' : ''}?sorter=LATEST`)) ?? {};
+      const { reviews } =
+        (await get<{ reviews?: ShopReview[] }>(`/shops/${shopId}/reviews${own ? '/me' : ''}?sorter=LATEST`)) ?? {};
       const review =
         Array.isArray(reviews) &&
         reviews.find((r) => r?.is_mine === own && (own || r.is_reported === false) && id(r.review_id));
@@ -280,7 +380,7 @@ async function fixtureBindings(templates, postId, shopId) {
   return bindings;
 }
 
-const dependencies = {
+const dependencies: Record<FixtureKey, FixtureDependency> = {
   postId: 'joined-callvan-post',
   userId: 'second-callvan-participant',
   shopId: 'fixture-shop',
@@ -289,15 +389,19 @@ const dependencies = {
 };
 
 // Kept separate from the route cache so callers cannot accidentally write IDs into evidence.
-export async function stagePreflight(context, screens, waitFor) {
+export async function stagePreflight(
+  context: StageContext,
+  screens: readonly StageScreen[],
+  waitFor: StageWaitFor,
+): Promise<StagePreflight> {
   const protectedScreens = screens.filter((s) => s.access === 'authenticated');
   const stageOrigin = await proveAnonymousStage(context, waitFor).catch(() => false);
-  const findings = {
+  const findings: StageFindings = {
     stageOrigin: stageOrigin ? 'verified' : 'unverified',
     login: 'not-requested',
     fixtures: {},
   };
-  let blocked = null;
+  let blocked: StageBlocker | null = null;
   if (protectedScreens.length) {
     if (!stageOrigin) blocked = 'stage-origin-unverified';
     else if (!loginId || !password) blocked = 'missing-stage-credentials';
@@ -311,7 +415,7 @@ export async function stagePreflight(context, screens, waitFor) {
     findings.login = blocked ?? 'verified';
   }
   const templates = protectedScreens.map((s) => s.path);
-  let bindings = {};
+  let bindings: FixtureBindings = {};
   if (!blocked && templates.some((p) => p.includes(':'))) {
     const input = process.env.KOIN_STAGE_CALLVAN_POST_ID;
     const args = [
@@ -320,13 +424,15 @@ export async function stagePreflight(context, screens, waitFor) {
       Number(process.env.KOIN_STAGE_SHOP_ID || 11),
     ];
     bindings =
-      (await context.page.evaluate(`(${fixtureBindings})(...${JSON.stringify(args)})`).catch(() => null)) ?? {};
+      (await context.page
+        .evaluate<FixtureBindings | null>(`(${fixtureBindings})(...${JSON.stringify(args)})`)
+        .catch(() => null)) ?? {};
   }
-  const routes = new Map();
+  const routes = new Map<string, StageRoute>();
   for (const { id, path } of protectedScreens) {
-    let unavailable = blocked;
-    const route = path.replace(/:(\w+)/g, (_, key) => {
-      const available = Number.isSafeInteger(bindings[key]) && bindings[key] > 0;
+    let unavailable: StageBlocker | FixtureDependency | null = blocked;
+    const route = path.replace(/:(\w+)/g, (_: string, key: FixtureKey) => {
+      const available = Number.isSafeInteger(bindings[key]) && (bindings[key] ?? 0) > 0;
       findings.fixtures[dependencies[key]] = blocked ? 'not-checked' : available ? 'verified' : 'unavailable';
       if (!available) unavailable ??= dependencies[key];
       return available ? String(bindings[key]) : '';
@@ -338,10 +444,10 @@ export async function stagePreflight(context, screens, waitFor) {
 
 // Record only the public label (or the empty chat composer), never a whole signed-in
 // viewport containing profile details, review content, or chat messages.
-function visibleClip(selector, label) {
+function visibleClip(selector: string | null, label: string | null): Clip | null {
   const nodes = selector ? document.querySelectorAll(selector) : document.querySelectorAll('body *');
   for (const element of nodes) {
-    const text = [...element.childNodes].find((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim() === label);
+    const text = [...element.childNodes].find((n) => n.nodeType === Node.TEXT_NODE && n.textContent!.trim() === label);
     if (selector ? !(element instanceof HTMLTextAreaElement && element.value === '') : !text) continue;
     if (!element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
     element.scrollIntoView({ block: 'center', behavior: 'instant' });
@@ -355,6 +461,9 @@ function visibleClip(selector, label) {
   return null;
 }
 
-export function targetClip(page, { target, targetText }) {
-  return page.evaluate(`(${visibleClip})(...${JSON.stringify([target, targetText])})`);
+export function targetClip(
+  page: Pick<Page, 'evaluate'>,
+  { target, targetText }: Pick<Screen, 'target' | 'targetText'>,
+): Promise<Clip | null> {
+  return page.evaluate<Clip | null>(`(${visibleClip})(...${JSON.stringify([target, targetText])})`);
 }

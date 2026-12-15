@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { TestContext } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { classifyVisit, normalizedScreenRun, parentIdentity, validateScreenRun } from './web-screen-evidence.ts';
+import type { EvidenceEntry, ScreenRunIdentity, VisitClassification } from './web-screen-evidence.ts';
+import type * as StageAuth from './web-screen-auth.ts';
+import type { StageScreen, StageWaitFor } from './web-screen-auth.ts';
+import type { Screen } from './web-suite.ts';
 
 const origin = 'http://localhost:3000';
-const identity = {
+const identity: ScreenRunIdentity = {
   schemaVersion: 1,
   environment: 'stage',
   runId: '12345678-1234-4321-9876-123456789abc',
@@ -12,14 +17,14 @@ const identity = {
   harnessSha: 'b'.repeat(40),
   parentRunId: null,
 };
-const spec = { id: 'articles', path: '/articles', route: 'articles.index.tsx', access: 'public' };
+const spec: Screen = { id: 'articles', path: '/articles', route: 'articles.index.tsx', access: 'public' };
 const ids = new Set(['articles', 'auth']);
 const visit = {
   state: { url: `${origin}/articles`, ready: true, hydrated: true, notFound: false, errorBoundaries: [] },
   record: { documentStatus: 200, documentLoads: 1, failedRequests: [], networkFailures: 0 },
   networkIdle: true,
 };
-const classify = (extra) =>
+const classify = (extra: Partial<VisitClassification>) =>
   classifyVisit({ screen: spec, origin, expectedPath: spec.path, viewport: 'desktop', stage: true, visit, ...extra });
 
 test('only stable target observations with direct rendered evidence are product failures', () => {
@@ -43,7 +48,7 @@ test('only stable target observations with direct rendered evidence are product 
   ])
     assert.equal(classify({ visit: { ...failure, ...change } }), 'unverified');
   assert.equal(classify({ visit: failure, stage: false }), 'unverified');
-  const guard = { ...spec, access: 'authenticated', desktopGuard: '/' };
+  const guard: Screen = { ...spec, access: 'authenticated', desktopGuard: '/' };
   assert.equal(classify({ visit: failure, screen: guard, session: true }), 'unverified');
   assert.equal(classify({ passed: true, screen: guard, session: true }), 'unverified');
   assert.equal(classify({ visit: failure, screen: { ...spec, access: 'login' } }), 'unverified');
@@ -51,7 +56,11 @@ test('only stable target observations with direct rendered evidence are product 
   assert.equal(classify({ passed: true, screen: { ...spec, access: 'authenticated' }, session: true }), 'unverified');
   const missing = { ...visit, state: { ...visit.state, notFound: true } };
   assert.equal(classify({ visit: missing }), 'unexpected-not-found');
-  for (const change of [{ expect: 'not-found' }, { source: 'stage fixture' }, { route: 'articles.$id.index.tsx' }])
+  for (const change of [
+    { expect: 'not-found' },
+    { source: 'stage fixture' },
+    { route: 'articles.$id.index.tsx' },
+  ] satisfies Partial<Screen>[])
     assert.equal(classify({ visit: missing, screen: { ...spec, ...change } }), 'unverified');
 });
 
@@ -60,7 +69,9 @@ const screenRun = () =>
 
 test('normalized reports contain only allowlisted fields and represent missing viewports explicitly', () => {
   const privateValue = 'sentinel-private-data';
-  const raw = [
+  // Raw sweep entries carry more than the evidence boundary reads; those extra fields must not leak.
+  type RawEntry = EvidenceEntry & { path?: string; desktop?: { failures?: string[]; screenshot?: string } };
+  const raw: RawEntry[] = [
     { ...spec, path: privateValue, desktop: { outcome: 'rendered-error-boundary', failures: [privateValue] } },
     { id: 'auth', access: 'login', desktop: { outcome: 'unverified', screenshot: privateValue } },
   ];
@@ -104,7 +115,7 @@ test('strict run validation rejects replay ambiguity and accidentally serialized
 
 test('a rerun links only to a validated root report with matching app/harness and screen scope', () => {
   const r = screenRun();
-  const link = (root, selected = ['articles']) => parentIdentity(root, ids, selected, r.appSha, r.harnessSha);
+  const link = (root: unknown, selected = ['articles']) => parentIdentity(root, ids, selected, r.appSha, r.harnessSha);
   assert.equal(link(r), r.runId);
   for (const patch of [
     { environment: 'local' },
@@ -116,8 +127,8 @@ test('a rerun links only to a validated root report with matching app/harness an
   assert.throws(() => link(r, ['auth']));
 });
 
-const protectedSpec = (id, path) => ({ id, path, access: 'authenticated' });
-const screens = [
+const protectedSpec = (id: string, path: string): StageScreen => ({ id, path, access: 'authenticated' });
+const screens: StageScreen[] = [
   spec,
   protectedSpec('chat', '/chat/:postId'),
   protectedSpec('participants', '/p/:postId'),
@@ -130,8 +141,8 @@ const screens = [
 // Exercise the actual browser-side expressions against inert, in-memory read responses.
 // No subprocess, browser, network, real credentials, or write endpoint is involved.
 function preview({ stage = 'https://api.stage.koreatech.in', anonymous = true } = {}) {
-  const calls = [],
-    inputs = [];
+  const calls: string[] = [],
+    inputs: string[] = [];
   const location = { origin, pathname: '/auth' };
   let signedIn = !anonymous;
   const fixtures = new Map([
@@ -144,7 +155,7 @@ function preview({ stage = 'https://api.stage.koreatech.in', anonymous = true } 
       { reviews: [{ is_mine: false, is_reported: false, review_id: 9827, content: 'private-text' }] },
     ],
   ]);
-  const fetch = async (path, options) => {
+  const fetch = async (path: string, options: { method?: string; redirect?: string }) => {
     assert.equal(options.method ?? 'GET', 'GET');
     assert.equal(options.redirect, 'error');
     calls.push(path);
@@ -158,13 +169,14 @@ function preview({ stage = 'https://api.stage.koreatech.in', anonymous = true } 
     context: {
       origin,
       cdp: {
-        send: async (method) => {
+        send: async <Result>(method: string) => {
           if (method === 'Input.insertText') inputs.push(method);
+          return undefined as Result;
         },
       },
       page: {
-        evaluate: async (expression) => runInNewContext(expression, { fetch, location, document, AbortSignal }),
-        click: async (label) => {
+        evaluate: async (expression: string) => runInNewContext(expression, { fetch, location, document, AbortSignal }),
+        click: async (label: string) => {
           if (label === 'submit stage login') {
             signedIn = true;
             location.pathname = '/setting';
@@ -175,7 +187,7 @@ function preview({ stage = 'https://api.stage.koreatech.in', anonymous = true } 
   };
 }
 
-async function withStageInputs(t, enabled) {
+async function withStageInputs(t: TestContext, enabled: boolean): Promise<typeof StageAuth> {
   const env = {
     KOIN_STAGE_LOGIN_ID: enabled ? 'inert-test-id' : '',
     MAESTRO_USER_PASSWORD: enabled ? 'inert-test-value' : '',
@@ -193,7 +205,7 @@ async function withStageInputs(t, enabled) {
   }
   return import(`./web-screen-auth.ts?test-credentials=${enabled}`);
 }
-const waitFor = async (_, probe) => assert.ok(await probe());
+const waitFor: StageWaitFor = async (_, probe) => assert.ok(await probe());
 
 test('stage proof precedes input; missing credentials and nonstage/opaque gateways cannot sign in', async (t) => {
   const { stagePreflight } = await withStageInputs(t, false);
@@ -201,7 +213,7 @@ test('stage proof precedes input; missing credentials and nonstage/opaque gatewa
   const result = await stagePreflight(verified.context, screens, waitFor);
   assert.equal(result.findings.stageOrigin, 'verified');
   assert.equal(result.findings.login, 'missing-stage-credentials');
-  assert.equal(result.routes.get('edit').blocked, 'missing-stage-credentials');
+  assert.equal(result.routes.get('edit')?.blocked, 'missing-stage-credentials');
   assert.ok(!result.routes.has(spec.id));
   assert.deepEqual(verified.calls, ['/api/v2/web/auth/session']);
   assert.deepEqual(verified.inputs, []);
@@ -213,7 +225,7 @@ test('a similar origin, non-anonymous session and wrong port block credentials e
     [preview({ stage: 'https://api.stage.koreatech.in.example' }), origin],
     [preview({ anonymous: false }), origin],
     [preview(), 'http://localhost:3001'],
-  ]) {
+  ] as const) {
     const { findings, routes } = await stagePreflight({ ...browser.context, origin: url }, screens, waitFor);
     assert.equal(findings.login, 'stage-origin-unverified');
     assert.ok([...routes.values()].every((v) => v.blocked === 'stage-origin-unverified'));
