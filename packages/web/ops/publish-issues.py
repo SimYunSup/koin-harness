@@ -125,6 +125,13 @@ def upload(key, directory, name):
     return f"https://raw.githubusercontent.com/{FORK}/{BRANCH}/{path}"
 
 
+def plain(value, limit=300):
+    """One-line text that cannot break out of an inline code span."""
+    if not isinstance(value, (str, int)):
+        return ""
+    return " ".join(str(value).replace("`", "'").split())[:limit]
+
+
 def safe_token(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]+", value)
 
@@ -191,6 +198,14 @@ def render(key, finding, previous, save_screenshot):
                   f"1. [{entry}]({TARGET}{quote(entry, safe='/')})를 엽니다."]
         lines.extend(f"{index}. {step}" for index, step in enumerate(steps, 2))
         lines += ["", f"- 기대: {expected}", f"- 실제: `{view}`에서 {problem}."]
+        for error in (candidate.get("errors") or [])[:3]:
+            if not isinstance(error, dict):
+                continue
+            summary = ": ".join(part for part in (plain(error.get("type"), 80), plain(error.get("message"))) if part)
+            lines.append(f"- 오류: `{summary or '내용 없음'}`")
+            where, function = plain(error.get("location"), 200), plain(error.get("function"), 120)
+            if where:
+                lines.append(f"  - 위치: `{where}`" + (f" (`{function}`)" if function else ""))
         if candidate.get("expected") in MISSING_UI:
             lines.append(f"- 확인되지 않은 요소: {MISSING_UI[candidate['expected']]}")
         for field, caption in (("surfaces", "확인된 화면 유형"), ("capabilities", "확인된 UI")):

@@ -16,7 +16,7 @@ import {
   screenEntries,
   stageRelease,
 } from './web-explore.mjs';
-import { guardPage, openBrowserSession } from './web-explore-browser.mjs';
+import { guardPage, openBrowserSession, sentryError } from './web-explore-browser.mjs';
 import {
   createPlanner,
   DEPLOYED_STAGE,
@@ -360,6 +360,8 @@ test('an uncaught error the app reports while a screen loads is a finding confir
       initialCounters: ZERO,
       observe: async () => current,
       counters: () => ({ ...counters }),
+      errorReports: (start, end) =>
+        Array.from({ length: end - start }, () => ({ type: 'TypeError', message: 'semesters is undefined' })),
       async goto(next) {
         load(next);
       },
@@ -375,11 +377,43 @@ test('an uncaught error the app reports while a screen loads is a finding confir
     steps: 6,
   });
   assert.deepEqual(
-    result.candidates.map(({ signature, entry, replay }) => [signature, entry, replay]),
-    [['uncaught-error-reported', '/timetable', 'matched']],
-    'only the screen whose load reported the error is a finding',
+    result.candidates.map(({ signature, entry, replay, errors }) => [signature, entry, replay, errors]),
+    [['uncaught-error-reported', '/timetable', 'matched', [{ type: 'TypeError', message: 'semesters is undefined' }]]],
+    'only the screen whose load reported the error is a finding, with what the error said',
   );
   assert.deepEqual(opened, ['/plain', '/timetable']);
+});
+
+test('a blocked Sentry envelope names the error, its innermost app frame and route', () => {
+  const event = {
+    transaction: '/timetable',
+    exception: {
+      values: [
+        {
+          type: 'TypeError',
+          value: "Cannot read properties of undefined (reading 'id')",
+          stacktrace: {
+            frames: [
+              { abs_path: `${DEPLOYED_STAGE}/assets/app.js`, lineno: 1, colno: 10, function: 'outer' },
+              { abs_path: `${DEPLOYED_STAGE}/assets/timetable.js?v=1`, lineno: 3, colno: 42, function: 'Timetable' },
+              { filename: 'node_modules/react.js', lineno: 9, colno: 9, in_app: false },
+            ],
+          },
+        },
+      ],
+    },
+  };
+  const envelope = [JSON.stringify({ event_id: 'x' }), JSON.stringify({ type: 'event' }), JSON.stringify(event)].join(
+    '\n',
+  );
+  assert.deepEqual(sentryError(envelope), {
+    type: 'TypeError',
+    message: "Cannot read properties of undefined (reading 'id')",
+    location: '/assets/timetable.js:3:42',
+    function: 'Timetable',
+    transaction: '/timetable',
+  });
+  assert.deepEqual(sentryError('{"type":"event"}\nnot json'), { message: 'Sentry 이벤트를 읽지 못했습니다' });
 });
 
 test('a screen that never settles after a step ends only that screen; the sweep continues', async () => {

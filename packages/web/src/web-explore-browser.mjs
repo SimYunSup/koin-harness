@@ -19,6 +19,48 @@ const TARGET_FILTER = [
 const CONTROLS_LIMIT = 48;
 const REQUEST_LOG_LIMIT = 300;
 
+const clip = (value, limit) => (typeof value === 'string' && value ? value.slice(0, limit) : undefined);
+
+/**
+ * What a blocked Sentry envelope says about its error: exception type and message, the innermost
+ * app frame and the route. Lets an issue name the error instead of only counting it.
+ */
+export function sentryError(envelope) {
+  const lines = String(envelope ?? '').split('\n');
+  for (let index = 0; index < lines.length - 1; index += 1) {
+    let header;
+    try {
+      header = JSON.parse(lines[index]);
+    } catch {
+      continue;
+    }
+    if (header?.type !== 'event') continue;
+    let event;
+    try {
+      event = JSON.parse(lines[index + 1]);
+    } catch {
+      return { message: 'Sentry 이벤트를 읽지 못했습니다' };
+    }
+    const exception = event?.exception?.values?.at(-1);
+    const frames = Array.isArray(exception?.stacktrace?.frames) ? exception.stacktrace.frames : [];
+    const frame = frames.findLast((item) => item?.in_app !== false) ?? frames.at(-1);
+    const file = frame && (URL.parse(frame.abs_path ?? frame.filename ?? '')?.pathname ?? frame.filename);
+    return Object.fromEntries(
+      Object.entries({
+        type: clip(exception?.type, 80),
+        message: clip(
+          exception?.value ?? event?.logentry?.formatted ?? event?.logentry?.message ?? event?.message,
+          300,
+        ),
+        location: frame ? clip(`${file ?? '?'}:${frame.lineno ?? '?'}:${frame.colno ?? '?'}`, 200) : undefined,
+        function: clip(frame?.function, 120),
+        transaction: clip(event?.transaction, 120),
+      }).filter(([, value]) => value !== undefined),
+    );
+  }
+  return { message: 'Sentry 이벤트를 읽지 못했습니다' };
+}
+
 // Report shape only: origin-relative path without query, identifier-like segments masked.
 function requestWhere(url, origin) {
   const parsed = URL.parse(url);
@@ -243,6 +285,8 @@ export async function guardPage(
 ) {
   const counters = { mutation: 0, navigation: 0, external: 0, failedRead: 0, background: 0, reportedError: 0 };
   const requestLog = new Map();
+  // One entry per counted `reportedError`, so counter snapshots slice the errors between them.
+  const reportedErrors = [];
   const note = (key) => {
     if (requestLog.has(key) || requestLog.size < REQUEST_LOG_LIMIT) requestLog.set(key, (requestLog.get(key) ?? 0) + 1);
   };
@@ -299,6 +343,7 @@ export async function guardPage(
       // The blocked Sentry envelope still tells us the page hit an uncaught error; only item types are read.
       else if (URL.parse(request.url)?.pathname === '/monitoring' && /"type":"event"/.test(request.postData ?? '')) {
         counters.reportedError += 1;
+        reportedErrors.push(sentryError(request.postData));
         note('reported-error POST /monitoring');
       }
       void cdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }).catch(fail);
@@ -347,6 +392,7 @@ export async function guardPage(
   return {
     counters: () => ({ ...counters }),
     requestLog: () => [...requestLog].map(([request, count]) => ({ request, count })),
+    errorReports: (start, end) => reportedErrors.slice(start, end),
     blockNavigation: () => {
       counters.navigation += 1;
       note('blocked-target');
@@ -602,6 +648,7 @@ export async function openBrowserSession({
       },
       counters: guard.counters,
       requestLog: guard.requestLog,
+      errorReports: guard.errorReports,
       screenshot: page.screenshotViewport,
       close,
     };
