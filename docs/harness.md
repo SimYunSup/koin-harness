@@ -102,7 +102,7 @@ pnpm development:board render "$WORK/sources.json" "$WORK/board.md"
 
 | 플랫폼  | 도구·동작                                                                       | 조건                          |
 | ------- | ------------------------------------------------------------------------------- | ----------------------------- |
-| 웹      | `web-scenario.mjs`: 개발 서버·Chrome 조작                                       | Node·Chrome                   |
+| 웹      | `web-scenario.ts`: 개발 서버·Chrome 조작                                       | Bun·Chrome(앱은 Node)        |
 | Android | `github-run.mjs`: 지정 커밋의 Actions 작업·산출물 조회                          | 대응하는 Maestro 실행         |
 | iOS     | `ios-scenario.mjs`, KOIN_iOS의 `.maestro/dining.yaml`: Simulator 빌드·실행·녹화 | macOS·Xcode·Maestro·빌드 설정 |
 
@@ -128,9 +128,9 @@ iOS:
 
 | 검사      | 웹                 | Android                              | iOS                    |
 | --------- | ------------------ | ------------------------------------ | ---------------------- |
-| 식단 진입 | `web-scenario.mjs` | `.maestro/dining.yaml`               | `.maestro/dining.yaml` |
-| 끼니 변경 | `web-scenario.mjs` | 점심 선택 후 결과 검증이 없어 미검증 | `.maestro/dining.yaml` |
-| 날짜 변경 | `web-scenario.mjs` | 없음                                 | 없음                   |
+| 식단 진입 | `web-scenario.ts` | `.maestro/dining.yaml`               | `.maestro/dining.yaml` |
+| 끼니 변경 | `web-scenario.ts` | 점심 선택 후 결과 검증이 없어 미검증 | `.maestro/dining.yaml` |
+| 날짜 변경 | `web-scenario.ts` | 없음                                 | 없음                   |
 
 Android와 iOS의 `.maestro/dining.yaml`은 각각 KOIN_ANDROID, KOIN_iOS 저장소에 있다. 예시 작업은 웹의 세 검사를 담는다. 모바일은 실제로 실행·확인한 범위만 완료로 표시한다.
 
@@ -153,7 +153,7 @@ pnpm development run "$WORK/web.task.json" web "$WORK/web.profile.json" <전체 
 
 ## Stage 웹 탐색
 
-화면 목록을 순회하는 검사와 별도로, `development:explore`(`packages/web/src/web-explore.mjs`)는 현재 화면의 조작 가능한 요소를 보고 다음 동작을 고른다. 메뉴 문구와 실제 결과가 어긋나면 같은 경로를 다시 실행해 재현 여부를 남긴다. 모델이 제안한 후보는 검토 자료이며 기존 검증의 통과·실패로 이어지지 않는다.
+화면 목록을 순회하는 검사와 별도로, `development:explore`(`packages/web/src/web-explore.ts`)는 현재 화면의 조작 가능한 요소를 보고 다음 동작을 고른다. 메뉴 문구와 실제 결과가 어긋나면 같은 경로를 다시 실행해 재현 여부를 남긴다. 모델이 제안한 후보는 검토 자료이며 기존 검증의 통과·실패로 이어지지 않는다.
 
 깨끗한 하니스 체크아웃과 Chrome을 준비한다. 실행 계정에서 `omp login`으로 로그인하고 `WEB_EXPLORE_MODEL`에 `openai-codex/gpt-6.2-sol`처럼 제공자와 모델을 함께 지정한다. 기본 경로에 `omp`가 없으면 `OMP_BIN`으로 실행 파일 위치를 지정한다. 하니스는 `omp auth-gateway stdio`에 허용된 화면 구조·조작 정보만 보내며 API 키는 받지 않는다.
 
@@ -184,6 +184,8 @@ packages/web/ops/install.sh --activate <REF>  # 통과하면 체크아웃과 dai
 ```
 
 `--activate`는 이전 체크아웃과 스크립트를 `~/.local/share/koin-stage-qa/release.*`에 보관한다. 롤백은 이전 REF를 다시 `--activate`하거나 보관본을 되돌린다.
+
+웹 하네스(`packages/web`)는 Bun 위의 TypeScript다. 고정 Playwright 이미지에는 Bun이 없으므로 러너는 `~/.local/share/koin-stage-qa/bun`(bun-linux-x64 실행 파일)을 컨테이너에 읽기 전용으로 붙여 쓴다. 이 파일이 없으면 `install.sh`가 멈춘다. 개발 장비에서는 `bun`이 PATH에 있어야 하고, `pnpm --filter @koin-harness/web test`가 `tsc --noEmit`(strict)와 `bun test`를 함께 실행한다. 검증 대상 앱(pnpm·vite)은 계속 Node로 돌며 `--node`로 실행 파일을 지정할 수 있다.
 
 사람이 판정한 발행 이슈는 `packages/web/src/evals/web-explore-oracle.json`에 사례로 추가한다. 결함(`defect`) 사례는 해당 서명을, 결함 아님(`not-defect`) 사례는 후보 없음을 내야 하며, 서명마다 결함 아님 대조군(`controlFor`)을 하나 이상 유지한다. 오탐을 고칠 때는 판정 규칙보다 이 사례를 먼저 추가한다.
 

@@ -27,7 +27,7 @@ flowchart TD
   E --> V["workflow: verify-matrix.mjs"]
   subgraph Stage["Rocky Desktop Stage QA"]
     D["cron: daily"] --> RUN["run: Docker"]
-    RUN --> X["web-explore.mjs"]
+    RUN --> X["web-explore.ts"]
     X --> P["publish-issues"]
   end
   P --> I["BCSD_united 이슈"]

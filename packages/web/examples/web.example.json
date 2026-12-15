@@ -13,8 +13,8 @@
       "kind": "scenario",
       "scenarioId": "dining-view",
       "command": [
-        "node",
-        "/절대/경로/koin-harness/packages/web/src/web-scenario.mjs",
+        "bun",
+        "/절대/경로/koin-harness/packages/web/src/web-scenario.ts",
         "--checkout",
         "/절대/경로/BCSD_united",
         "--scenario",
@@ -28,8 +28,8 @@
       "kind": "scenario",
       "scenarioId": "dining-meal-change",
       "command": [
-        "node",
-        "/절대/경로/koin-harness/packages/web/src/web-scenario.mjs",
+        "bun",
+        "/절대/경로/koin-harness/packages/web/src/web-scenario.ts",
         "--checkout",
         "/절대/경로/BCSD_united",
         "--scenario",
@@ -43,8 +43,8 @@
       "kind": "scenario",
       "scenarioId": "dining-date-change",
       "command": [
-        "node",
-        "/절대/경로/koin-harness/packages/web/src/web-scenario.mjs",
+        "bun",
+        "/절대/경로/koin-harness/packages/web/src/web-scenario.ts",
         "--checkout",
         "/절대/경로/BCSD_united",
         "--scenario",
@@ -58,7 +58,7 @@
       "kind": "scenario",
       "scenarioId": "dining-view",
       "command": [
-        "node",
+        "bun",
         "/절대/경로/koin-harness/packages/workflow/src/design-qa.mjs",
         "--out",
         "apps/web/.wrangler/harness/design-qa",

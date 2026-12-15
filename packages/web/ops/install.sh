@@ -15,6 +15,8 @@ image=$(awk '/--workdir \/work / { print $3 }' "$base/run")
 chrome=$(sed -n 's/.*--env CHROME_BIN=\([^ ]*\).*/\1/p' "$base/run")
 [[ $image =~ ^mcr\.microsoft\.com/playwright@sha256:[0-9a-f]{64}$ && $chrome =~ ^/ms-playwright/[A-Za-z0-9._/-]+$ ]]
 [[ -x "$base/daily" && -x "$base/run" && -x "$base/publish-issues" && -x "$base/fix-findings" ]]
+# The web harness runs on Bun. The pinned image has none, so the runner keeps one binary beside the scripts.
+[[ -x "$base/bun" ]] || { echo "Bun is missing: place the bun-linux-x64 binary at $base/bun" >&2; exit 1; }
 exec 8>"$base/release.lock"
 flock -n 8
 stage=$(mktemp -d "$base/release.XXXXXX")
@@ -54,8 +56,12 @@ container=(/usr/bin/docker run --rm --pull never --read-only --cap-drop ALL --se
 ' clone "$repo" "$ref"
 # The real-Chrome scenario (login gate vs dead link included) runs here too, under the runner's sandbox.
 "${container[@]}" --network none --cap-add SYS_CHROOT --security-opt "seccomp=$base/chromium-seccomp.json" \
-    --shm-size 256m --env "WEB_EXPLORE_TEST_CHROME=$chrome" "$image" \
-    node --test packages/web/src/*.test.mjs packages/workflow/src/security-review.test.mjs
+    --shm-size 256m --env "WEB_EXPLORE_TEST_CHROME=$chrome" \
+    --mount "type=bind,src=$base/bun,dst=/opt/bun,readonly" --env BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 \
+    --entrypoint /bin/sh "$image" -ec '
+    /opt/bun test packages/web/src
+    node --test packages/workflow/src/security-review.test.mjs
+'
 python3 -B -m unittest discover -s "$stage/checkout/packages/web/ops" -p 'test_*.py'
 
 install -m 700 -- "$stage/checkout/packages/web/ops/daily.sh" "$stage/daily"

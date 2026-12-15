@@ -35,9 +35,10 @@ exec /usr/bin/docker run --rm --init --pull never --read-only --user "$(id -u):$
   --mount "type=bind,src=$HOME/.omp,dst=/qa-home/.omp" \
   --mount "type=bind,src=$HOME/.local/bin/omp,dst=/opt/omp,readonly" \
   --mount "type=bind,src=$base/omp-run,dst=/opt/omp-run,readonly" \
+  --mount "type=bind,src=$base/bun,dst=/opt/bun,readonly" --env BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 \
   --env HOME=/tmp --env OMP_BIN=/opt/omp-run "${account[@]}" "${issue_routes[@]}" \
   --env WEB_EXPLORE_MODEL=openai-codex/gpt-6.1-terra \
   --env CHROME_BIN=/ms-playwright/chromium-1248/chrome-linux64/chrome \
   --workdir /work mcr.microsoft.com/playwright@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f \
-  node packages/web/src/web-explore.mjs --checkout . --out ".runs/$run" \
+  /opt/bun packages/web/src/web-explore.ts --checkout . --out ".runs/$run" \
   --deployed-stage --access "$access" --viewport "$viewport" "${budget[@]}"
