@@ -344,6 +344,49 @@ test('all-screens mode visits each screen, survives a broken one, and replays a 
   assert.equal(result.candidates[0].replay, 'matched');
 });
 
+test('a screen that never settles after a step ends only that screen; the sweep continues', async () => {
+  const stuck = observation('/stuck', { controls: [{ ...control('open-menu'), id: 1 }] });
+  const pages = { '/stuck': stuck, '/plain': observation('/plain') };
+  const opened = [];
+  const openSession = async (entry) => {
+    opened.push(entry);
+    let current = pages[entry];
+    let acted = false;
+    return {
+      initialCounters: ZERO,
+      async observe() {
+        if (acted) throw new Error('Timed out after 10000ms waiting for settled exploration UI');
+        return current;
+      },
+      counters: () => ({ ...ZERO }),
+      async goto(next) {
+        current = pages[next];
+      },
+      async perform() {
+        acted = true;
+        return true;
+      },
+      close: async () => {},
+    };
+  };
+  const result = await explore({
+    openSession,
+    planner: async () => choose(stuck, 'open-menu'),
+    entries: ['/stuck', '/plain'],
+    stepsPerEntry: 3,
+    steps: 6,
+  });
+  assert.equal(result.termination, 'entries-complete');
+  assert.deepEqual(
+    result.coverage.map(({ entry, outcome, reason }) => [entry, outcome, reason]),
+    [
+      ['/stuck', 'unavailable', 'Timed out after 10000ms waiting for settled exploration UI'],
+      ['/plain', 'no-controls', undefined],
+    ],
+  );
+  assert.deepEqual(opened, ['/stuck', '/plain'], 'the next screen starts in a fresh browser');
+});
+
 test('the catalog marks club create/edit screens login-only and never a public screen', async () => {
   const views = await loginOnlyViews();
   for (const view of [
@@ -623,7 +666,7 @@ test('a sweep resumes only the latest cycle and starts a new one once every scre
   const scope = { appSha: 'a'.repeat(40), viewport: 'desktop', stepsPerEntry: 6 };
   for (const [name, sweepCycle, coveredEntries] of [
     ['first', undefined, ['/articles', '/shop', '/room']],
-    ['second', 1, ['/shop']],
+    ['second', 1, ['/shop', '/auth/findpw/계정인증', '/department/ACADEMIC']],
   ]) {
     await mkdir(path.join(dir, name));
     await writeFile(
@@ -641,14 +684,15 @@ test('a sweep resumes only the latest cycle and starts a new one once every scre
   }
   const memory = await loadMemory(dir, 'current', 'anonymous', scope);
   assert.equal(memory.sweepCycle, 1);
-  assert.deepEqual([...memory.coveredEntries], ['/shop']);
+  // Catalogue paths with Korean or upper-case segments must survive, or the cycle can never finish.
+  assert.deepEqual([...memory.coveredEntries], ['/shop', '/auth/findpw/계정인증', '/department/ACADEMIC']);
 
-  const entries = ['/articles', '/shop', '/room'];
+  const entries = ['/articles', '/shop', '/auth/findpw/계정인증', '/department/ACADEMIC', '/room'];
   const openIssues = new Map([['/room', 'open-issue']]);
   // Cycle 1 has not attempted /articles yet.
   assert.deepEqual(sweepScope(entries, memory, openIssues), { cycle: 1, covered: memory.coveredEntries });
   // Every screen but the open-issue one was attempted: the next run starts cycle 2 from nothing.
-  const done = { ...memory, coveredEntries: new Set(['/articles', '/shop']) };
+  const done = { ...memory, coveredEntries: new Set(['/articles', ...memory.coveredEntries]) };
   assert.deepEqual(sweepScope(entries, done, openIssues), { cycle: 2, covered: new Set() });
 });
 

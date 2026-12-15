@@ -448,6 +448,7 @@ export async function explore({
       const baselineFinding = findCandidate(null, before, undefined, undefined, protectedViews);
       if (baselineFinding) await record(baselineFinding, before);
       let end = 'step-budget';
+      let reason;
       let index = 0;
       let consecutiveRejections = 0;
       let promptIntent;
@@ -525,8 +526,15 @@ export async function explore({
         try {
           result = await perform(session, before, step);
         } catch (error) {
-          if (!signal?.aborted) throw error;
-          end = 'timeout';
+          if (signal?.aborted) {
+            end = 'timeout';
+            break;
+          }
+          if (!sweep) throw error;
+          // A screen that never settles after a step ends only that screen; the sweep goes on in a fresh browser.
+          end = 'unavailable';
+          // Harness step labels only (e.g. which wait timed out); never page content.
+          reason = String(error?.message ?? 'unavailable').slice(0, 120);
           break;
         }
         const { after, outcome, blocked, reportedErrors } = result;
@@ -592,13 +600,20 @@ export async function explore({
         termination = end;
         break;
       }
-      coverage.push({ entry: segment.entry, view: entryView, steps: index, outcome: end, issues: issuesSince(start) });
+      coverage.push({
+        entry: segment.entry,
+        view: entryView,
+        steps: index,
+        outcome: end,
+        ...(reason ? { reason } : {}),
+        issues: issuesSince(start),
+      });
       if (['timeout', 'planner-failed', 'candidate-budget'].includes(end)) {
         termination = end;
         break;
       }
-      // The page could not be observed after a blocked request; continue on a fresh browser.
-      if (end === 'policy-blocked') await closeSession();
+      // The page could not be observed after a blocked request or a step; continue on a fresh browser.
+      if (end === 'policy-blocked' || end === 'unavailable') await closeSession();
     }
     collect();
   } finally {
@@ -697,9 +712,10 @@ export async function loadMemory(reportsDir, exclude, access = 'anonymous', scop
         sweepCycle = cycle;
         coveredEntries = new Set();
       }
+      // Catalogue paths may carry Korean or upper-case segments; only membership against the catalogue matters.
       if (cycle === sweepCycle)
         for (const entry of report.coveredEntries)
-          if (typeof entry === 'string' && ENTRY_PATH.test(entry)) coveredEntries.add(entry);
+          if (typeof entry === 'string' && entry.startsWith('/') && entry.length <= 200) coveredEntries.add(entry);
     }
     const entry = typeof report?.entry === 'string' && entryAllowed(report.entry) ? report.entry : '/';
     if (sameAccess) entries.set(entry, (entries.get(entry) ?? 0) + 1);
