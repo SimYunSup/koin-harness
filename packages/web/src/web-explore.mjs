@@ -42,6 +42,9 @@ function stateWithView(state) {
   return { ...state, view: routeShape(state.href) };
 }
 
+// Uncaught errors the app reported (blocked Sentry event envelopes) between two counter snapshots.
+const reportedSince = (start, end) => (end?.reportedError ?? 0) - (start?.reportedError ?? 0);
+
 function sameControl(a, b) {
   return (
     a.index === b.index && a.role === b.role && a.intent === b.intent && a.region === b.region && a.href === b.href
@@ -121,6 +124,8 @@ const EXPECTED_CAPABILITY = {
 // arriving on one without a login form or prompt means its content rendered without a session.
 export function findCandidate(before, after, step, originalIntent, protectedViews) {
   if (after.renderedError && !before?.renderedError) return { signature: 'rendered-error-boundary' };
+  // `reportedErrors` counts only what this load or step reported, so an earlier error is not reported again.
+  if (after.reportedErrors > 0) return { signature: 'uncaught-error-reported' };
   if (
     protectedViews?.has(after.view) &&
     after.view !== before?.view &&
@@ -208,7 +213,8 @@ async function perform(session, before, step) {
   }
   const end = session.counters();
   const blocked = blockedDelta(counters, end);
-  const reportedErrors = (end.reportedError ?? 0) - (counters.reportedError ?? 0);
+  const reportedErrors = reportedSince(counters, end);
+  after.reportedErrors = reportedErrors;
   const outcome = !acted
     ? 'stale-control'
     : fingerprint(before) !== fingerprint(after) ||
@@ -235,6 +241,7 @@ async function replay(openSession, candidate, capture, signal, deployed, protect
     signal?.throwIfAborted();
     session = await openSession(candidate.entry);
     let state = stateWithView(await session.observe());
+    state.reportedErrors = reportedSince(session.initialCounters, session.counters());
     if (startupBlock(session, deployed)) return { status: 'blocked', screenshot: null };
     let finding = findCandidate(null, state, undefined, undefined, protectedViews);
     let promptIntent;
@@ -405,11 +412,13 @@ export async function explore({
           session = await openSession(segment.entry);
           start = new Map();
           before = stateWithView(await session.observe());
+          before.reportedErrors = reportedSince(session.initialCounters, session.counters());
           block = startupBlock(session, deployed);
         } else {
           const counters = session.counters();
           await session.goto(segment.entry);
           before = stateWithView(await session.observe());
+          before.reportedErrors = reportedSince(counters, session.counters());
           block = loadBlock(counters, session.counters(), deployed);
         }
       } catch (error) {

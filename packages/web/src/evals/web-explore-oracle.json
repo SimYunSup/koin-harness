@@ -341,6 +341,40 @@
       },
       "signature": null,
       "controlFor": "anonymous-protected-screen"
+    },
+    {
+      "id": "uncaught-error-on-click",
+      "label": "defect",
+      "before": {
+        "href": "/timetable"
+      },
+      "after": {
+        "href": "/timetable",
+        "reportedErrors": 1
+      },
+      "step": {
+        "action": "click",
+        "control": { "intent": "semester", "role": "button", "region": "content", "expectation": "none" }
+      },
+      "signature": "uncaught-error-reported"
+    },
+    {
+      "id": "uncaught-error-reported-by-previous-step",
+      "label": "not-defect",
+      "before": {
+        "href": "/timetable",
+        "reportedErrors": 1
+      },
+      "after": {
+        "href": "/timetable",
+        "reportedErrors": 0
+      },
+      "step": {
+        "action": "click",
+        "control": { "intent": "semester", "role": "button", "region": "content", "expectation": "none" }
+      },
+      "signature": null,
+      "controlFor": "uncaught-error-reported"
     }
   ]
 }

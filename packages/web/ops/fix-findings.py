@@ -51,6 +51,7 @@ DESCRIPTIONS = {
     "horizontal-page-overflow": "페이지 너비가 뷰포트보다 넓어져 가로 스크롤이 생겼다.",
     "navigation-did-not-complete": "링크·버튼으로 화면 이동을 시작했지만 이동이 끝나지 않았다.",
     "rendered-error-boundary": "화면이 오류 경계(error boundary)를 렌더링했다.",
+    "uncaught-error-reported": "화면을 열거나 조작할 때 처리되지 않은 오류가 Sentry로 보고됐다.",
     "intent-destination-mismatch": "조작한 컨트롤이 가리키는 곳과 실제 도착한 화면이 다르다.",
     "announced-control-state-unchanged": "컨트롤을 조작했지만 접근성 상태가 바뀌지 않았다.",
 }

@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 ACCOUNT = "whatever-thinking-ai"
 REPO = "BCSDLab/BCSD_united"
@@ -18,11 +19,14 @@ BASE = Path.home() / ".local/share/koin-stage-qa"
 MARKER = "koin-stage-qa:"
 ENTRY = re.compile(r"/(?:[a-z0-9-]+(?:/[a-z0-9-]+)*)?")
 VIEW = re.compile(r"/(?:(?:[a-z0-9-]+|:page)(?:/(?:[a-z0-9-]+|:page))*)?")
+# Catalogue entries may carry Korean or upper-case segments (e.g. /auth/findpw/계정인증).
+CATALOG_ENTRY = re.compile(r"/[^\s()\[\]<>`?#]{0,199}")
 PROBLEMS = {
     "anonymous-protected-screen": ("비로그인 상태에서 보호 화면이 열립니다", "로그인 화면으로 이동합니다."),
     "horizontal-page-overflow": ("페이지가 가로로 넘칩니다", "가로 스크롤 없이 화면이 뷰포트에 맞습니다."),
     "navigation-did-not-complete": ("링크를 눌러도 화면이 바뀌지 않습니다", "링크의 도착 화면이 열립니다."),
     "rendered-error-boundary": ("오류 화면이 표시됩니다", "오류 화면 없이 페이지가 열립니다."),
+    "uncaught-error-reported": ("처리되지 않은 스크립트 오류가 발생합니다", "스크립트 오류 없이 화면이 동작합니다."),
     "intent-destination-mismatch": ("조작 후 필요한 UI가 보이지 않습니다", None),
     "announced-control-state-unchanged": ("조작 후 컨트롤 상태가 바뀌지 않습니다", None),
 }
@@ -162,7 +166,7 @@ def findings(paths):
             evidence = candidate.get("reproduction") or {}
             steps = [describe_step(step) for step in evidence.get("steps", [])]
             expected = EXPECTED.get(candidate.get("expected")) or PROBLEMS[sig][1]
-            if not (ENTRY.fullmatch(entry or "") and VIEW.fullmatch(view or "") and expected and evidence
+            if not (CATALOG_ENTRY.fullmatch(entry or "") and VIEW.fullmatch(view or "") and expected and evidence
                     and all(steps) and (sig not in ACT_REQUIRED or steps)):
                 print(f"skip: {sig} — 재현 정보 부족")
                 continue
@@ -183,7 +187,8 @@ def render(key, finding, previous, save_screenshot):
     for report, candidate, directory, entry, steps, expected in finding["hits"][:2]:
         access = "로그인" if report.get("access") == "authenticated" else "비로그인"
         viewport = "데스크톱" if report.get("viewport") == "desktop" else "모바일"
-        lines += ["", f"## 재현 방법 — {access} · {viewport}", "", f"1. [{entry}]({TARGET}{entry})를 엽니다."]
+        lines += ["", f"## 재현 방법 — {access} · {viewport}", "",
+                  f"1. [{entry}]({TARGET}{quote(entry, safe='/')})를 엽니다."]
         lines.extend(f"{index}. {step}" for index, step in enumerate(steps, 2))
         lines += ["", f"- 기대: {expected}", f"- 실제: `{view}`에서 {problem}."]
         if candidate.get("expected") in MISSING_UI:

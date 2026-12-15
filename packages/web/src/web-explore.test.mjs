@@ -94,6 +94,7 @@ test('the finding oracle agrees with every human-labeled observation', async () 
   assert.deepEqual(wrong, []);
   for (const signature of [
     'rendered-error-boundary',
+    'uncaught-error-reported',
     'anonymous-protected-screen',
     'horizontal-page-overflow',
     'intent-destination-mismatch',
@@ -342,6 +343,43 @@ test('all-screens mode visits each screen, survives a broken one, and replays a 
   assert.equal(result.candidates[0].entry, '/wide');
   assert.equal(result.candidates[0].signature, 'horizontal-page-overflow');
   assert.equal(result.candidates[0].replay, 'matched');
+});
+
+test('an uncaught error the app reports while a screen loads is a finding confirmed on a fresh browser', async () => {
+  const opened = [];
+  const openSession = async (entry) => {
+    opened.push(entry);
+    let counters = { ...ZERO };
+    let current = observation(entry);
+    const load = (next) => {
+      current = observation(next);
+      if (next === '/timetable') counters = { ...counters, reportedError: counters.reportedError + 1 };
+    };
+    load(entry);
+    return {
+      initialCounters: ZERO,
+      observe: async () => current,
+      counters: () => ({ ...counters }),
+      async goto(next) {
+        load(next);
+      },
+      perform: async () => assert.fail('no controls to act on'),
+      close: async () => {},
+    };
+  };
+  const result = await explore({
+    openSession,
+    planner: async () => assert.fail('no controls means no planner call'),
+    entries: ['/plain', '/timetable', '/after'],
+    stepsPerEntry: 2,
+    steps: 6,
+  });
+  assert.deepEqual(
+    result.candidates.map(({ signature, entry, replay }) => [signature, entry, replay]),
+    [['uncaught-error-reported', '/timetable', 'matched']],
+    'only the screen whose load reported the error is a finding',
+  );
+  assert.deepEqual(opened, ['/plain', '/timetable']);
 });
 
 test('a screen that never settles after a step ends only that screen; the sweep continues', async () => {

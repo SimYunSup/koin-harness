@@ -67,6 +67,17 @@ class IssueEvidenceTest(unittest.TestCase):
         self.assertIn('![재실행 화면](https://example.test/02-replay-1.png)', body)
 
 
+    def test_korean_catalogue_entry_files_an_issue_with_an_encoded_link(self):
+        self.candidate.update(signature='uncaught-error-reported', expected=None, view='/auth/findpw/:page',
+                              entry='/auth/findpw/계정인증')
+        self.candidate['reproduction'] = {'steps': [], 'capabilities': [], 'surfaces': []}
+        (key, finding), = self.findings().items()
+        title, body = PUBLISH['render'](key, finding, None, lambda *_: None)
+        self.assertEqual(title, '[Stage 탐색] /auth/findpw/:page: 처리되지 않은 스크립트 오류가 발생합니다')
+        self.assertIn('[/auth/findpw/계정인증](https://stage.koreatech.in/auth/findpw/%EA%B3%84%EC%A0%95%EC%9D%B8%EC%A6%9D)', body)
+        self.candidate['entry'] = '/auth/findpw/x)(y'
+        self.assertEqual(self.findings(), {})
+
     def test_only_open_issues_with_exact_paths_exclude_screens(self):
         issues = {
             'a': {'state': 'open', 'title': '[Stage 탐색] /room: 오류'},

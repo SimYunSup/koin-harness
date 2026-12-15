@@ -37,6 +37,7 @@ const LINKED_PULLS = `query($owner:String!,$repo:String!,$number:Int!) {
 const SUMMARIES = {
   'anonymous-protected-screen': '비로그인 사용자가 {view} 화면을 열지 못하게 한다',
   'rendered-error-boundary': '{view} 화면에 오류 화면이 표시되지 않게 한다',
+  'uncaught-error-reported': '{view} 화면에서 처리되지 않은 오류가 나지 않게 한다',
   'horizontal-page-overflow': '{view} 화면이 가로로 넘치지 않게 한다',
   'intent-destination-mismatch': '{view} 화면의 메뉴가 의도한 화면으로 이동하게 한다',
   'navigation-did-not-complete': '{view} 화면의 이동이 끝나게 한다',
