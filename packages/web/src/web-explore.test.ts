@@ -428,6 +428,8 @@ test('a blocked Sentry envelope names the error, its innermost app frame and rou
           stacktrace: {
             frames: [
               { abs_path: `${DEPLOYED_STAGE}/assets/app.js`, lineno: 1, colno: 10, function: 'outer' },
+              { abs_path: `${ORIGIN}/assets/other.js`, lineno: 1, colno: 2, function: HIDDEN },
+              { filename: '/assets/vendor.js', lineno: 1, colno: 3, in_app: false },
               { abs_path: `${DEPLOYED_STAGE}/assets/timetable.js?v=1`, lineno: 3, colno: 42, function: 'Timetable' },
               { filename: 'node_modules/react.js', lineno: 9, colno: 9, in_app: false },
             ],
@@ -439,14 +441,67 @@ test('a blocked Sentry envelope names the error, its innermost app frame and rou
   const envelope = [JSON.stringify({ event_id: 'x' }), JSON.stringify({ type: 'event' }), JSON.stringify(event)].join(
     '\n',
   );
-  assert.deepEqual(sentryError(envelope), {
+  assert.deepEqual(sentryError(envelope, DEPLOYED_STAGE), {
     type: 'TypeError',
     message: "Cannot read properties of undefined (reading 'id')",
     location: '/assets/timetable.js:3:42',
     function: 'Timetable',
+    frames: [
+      { location: '/assets/timetable.js:3:42', function: 'Timetable' },
+      { location: '/assets/vendor.js:1:3' },
+      { location: '/assets/app.js:1:10', function: 'outer' },
+    ],
     transaction: '/timetable',
   });
-  assert.deepEqual(sentryError('{"type":"event"}\nnot json'), { message: 'Sentry 이벤트를 읽지 못했습니다' });
+  assert.deepEqual(sentryError('{"type":"event"}\nnot json', DEPLOYED_STAGE), {
+    message: 'Sentry 이벤트를 읽지 못했습니다',
+  });
+});
+
+test('debugger stacks keep only bounded same-origin asset positions, including repeated calls', () => {
+  const call = { lineNumber: 0, columnNumber: 0, url: `${ORIGIN}/assets/App-a_1.js?${HIDDEN}#hash` };
+  const callFrames = [
+    { ...call, functionName: 'Object.render' },
+    ...[`${ORIGIN}0/assets/app.js`, `//elsewhere/assets/app.js`, `/assets/${HIDDEN}/app.js`, '/assets/x.css'].map(
+      (url) => ({ ...call, url }),
+    ),
+    { ...call, lineNumber: -1 },
+    { ...call, url: '/assets/vendor.js#fragment', functionName: HIDDEN },
+    ...Array.from({ length: 80 }, () => call),
+  ];
+  const { frames } = pageException({ stackTrace: { callFrames } }, ORIGIN);
+  assert.equal(frames?.length, 64);
+  assert.deepEqual(frames?.slice(0, 3), [
+    { location: '/assets/App-a_1.js:1:1', function: 'Object.render' },
+    { location: '/assets/vendor.js:1:1' },
+    { location: '/assets/App-a_1.js:1:1' },
+  ]);
+});
+
+test('production React error keeps only valid Stage component names', () => {
+  const event = {
+    message: 'Minified React error #418',
+    extra: { reactComponents: ['Timetable', 'User (secret)', '#invalid', 'App'] },
+  };
+  assert.deepEqual(sentryError(`{"type":"event"}\n${JSON.stringify(event)}`, DEPLOYED_STAGE), {
+    message: event.message,
+    components: ['Timetable', 'App'],
+  });
+});
+
+test('development hydration diagnostics extract component names without diff text, props or stack URLs', () => {
+  const summary = 'Hydration failed because the server rendered HTML did not match the client.';
+  const value = `${summary}\n${'.'.repeat(310)}\n  <App user="${HIDDEN}">\n    <Timetable>\n      <div>\n+ ${HIDDEN}\n    at Render (${HIDDEN})`;
+  const event = { exception: { values: [{ type: 'Error', value }] } };
+  const expected = { type: 'Error', message: summary, components: ['App', 'Timetable'] };
+  assert.deepEqual(sentryError(`{"type":"event"}\n${JSON.stringify(event)}`, ORIGIN), expected);
+  const exception = { className: 'Error', description: `Error: ${value}` };
+  assert.deepEqual(pageException({ exception }, ORIGIN), expected);
+  const plain = { message: `${summary}\n  <div>\n+ ${HIDDEN}` };
+  assert.deepEqual(sentryError(`{"type":"event"}\n${JSON.stringify(plain)}`, ORIGIN), { message: summary });
+  const trace = `${summary}\n    at Timetable (${HIDDEN})\n    at div\n    at App`;
+  assert.deepEqual(pageException({ exception: { description: trace } }, ORIGIN).components, ['Timetable', 'App']);
+  assert.equal(pageException({ exception: { description: `Other error\n  <App>` } }, ORIGIN).components, undefined);
 });
 
 test('a screen that never settles after a step ends only that screen; the sweep continues', async () => {
@@ -1065,13 +1120,14 @@ test('the debugger reports uncaught exceptions once; failed fetches the guard ca
       callFrames: [{ functionName: 'Timetable', url: `${ORIGIN}/assets/app.js?v=1`, lineNumber: 2, columnNumber: 41 }],
     },
   };
-  assert.deepEqual(pageException(uncaught), {
+  assert.deepEqual(pageException(uncaught, ORIGIN), {
     type: 'TypeError',
     message: "Cannot read properties of undefined (reading 'id')",
     location: '/assets/app.js:3:42',
     function: 'Timetable',
+    frames: [{ location: '/assets/app.js:3:42', function: 'Timetable' }],
   });
-  assert.deepEqual(pageException({ text: 'Uncaught (in promise)', exception: { value: 'plain rejection' } }), {
+  assert.deepEqual(pageException({ text: 'Uncaught (in promise)', exception: { value: 'plain rejection' } }, ORIGIN), {
     message: 'plain rejection',
   });
 
@@ -1091,6 +1147,18 @@ test('the debugger reports uncaught exceptions once; failed fetches the guard ca
   });
   reported('TypeError', 'NetworkError when attempting to fetch resource.');
   assert.equal(guard.counters().reportedError, 2);
+  const summary = 'Hydration failed because the server rendered HTML did not match the client.';
+  reported('Error', `${summary}\n  <App>`);
+  thrown({ ...uncaught, exception: { className: 'Error', description: `Error: ${summary}` } });
+  assert.equal(guard.counters().reportedError, 3);
+  assert.deepEqual(guard.errorReports(2), [
+    {
+      type: 'Error',
+      message: summary,
+      components: ['App'],
+      frames: [{ location: '/assets/app.js:3:42', function: 'Timetable' }],
+    },
+  ]);
   assert.deepEqual(
     guard.errorReports(0, 2).map(({ type }) => type),
     ['TypeError', 'RangeError'],

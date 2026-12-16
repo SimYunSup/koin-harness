@@ -89,6 +89,27 @@ class IssueEvidenceTest(unittest.TestCase):
         self.candidate['entry'] = '/auth/findpw/x)(y'
         self.assertEqual(self.findings(), {})
 
+    def test_pinned_app_frames_and_same_run_dev_summary_only(self):
+        sha = self.report['appSha'] = 'a' * 40
+        self.candidate.update(signature='uncaught-error-reported', reproduction={'steps': []}, errors=[{
+            'location': '/assets/index.js:1:999', 'frames': [
+                {'original': 'apps/web/src/routes/timetable.tsx:23:7'},
+                {'original': 'apps/web/src/../private.ts:1:2'},
+                {'original': 'node_modules/react/private.ts:4:1'},
+            ],
+        }])
+        dev = {'schemaVersion': 1, 'appSha': sha, 'candidate': 1, 'runId': self.report['runId'],
+               'status': 'completed', 'hydration': True, 'diagnostics': ['private']}
+        (key, finding), = self.findings().items()
+        for run_id in (self.report['runId'], 'another-run'):
+            dev['runId'] = run_id
+            self.path.with_name('dev-replay-1.json').write_text(json.dumps(dev), encoding='utf-8')
+            _, body = PUBLISH['render'](key, finding, None, lambda *_: None)
+            self.assertIn(f'/blob/{sha}/apps/web/src/routes/timetable.tsx#L23', body)
+            self.assertIn('/assets/index.js:1:999', body)
+            self.assertNotIn('private', body)
+            self.assertEqual('하이드레이션 불일치 확인' in body, run_id == self.report['runId'])
+
     def test_only_open_issues_with_exact_paths_exclude_screens(self):
         issues = {
             'a': {'state': 'open', 'title': '[Stage 탐색] /room: 오류'},

@@ -71,6 +71,7 @@ install -m 700 -- "$stage/checkout/packages/web/ops/fix-findings.py" "$stage/fix
 python3 -B -c 'import ast, pathlib, sys; [ast.parse(pathlib.Path(p).read_text(encoding="utf-8")) for p in sys.argv[1:]]' "$stage/publish-issues" "$stage/fix-findings"
 bash -n "$stage/daily"
 bash -n "$stage/run"
+bash -n "$stage/checkout/packages/web/ops/dev-replay.sh"
 
 if [[ $mode == --activate ]]; then
     exec 9>"$base/run.lock"

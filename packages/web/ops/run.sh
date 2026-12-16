@@ -26,7 +26,7 @@ if [[ "$mode" == all ]]; then
   fi
   issue_routes=(--env "KOIN_QA_ISSUE_ROUTES=$routes")
 fi
-exec /usr/bin/docker run --rm --init --pull never --read-only --user "$(id -u):$(id -g)" \
+/usr/bin/docker run --rm --init --pull never --read-only --user "$(id -u):$(id -g)" \
   --memory 2048m --cpus 2 --pids-limit 384 --shm-size 256m --cap-drop ALL --cap-add SYS_CHROOT \
   --security-opt no-new-privileges --security-opt "seccomp=$base/chromium-seccomp.json" \
   --tmpfs /tmp:rw,nosuid,nodev,size=640m \
@@ -42,3 +42,13 @@ exec /usr/bin/docker run --rm --init --pull never --read-only --user "$(id -u):$
   --workdir /work mcr.microsoft.com/playwright@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f \
   /opt/bun packages/web/src/web-explore.ts --checkout . --out ".runs/$run" \
   --deployed-stage --access "$access" --viewport "$viewport" "${budget[@]}"
+
+# Keep the private map key out of the browser, app and planner container.
+if [[ -r "$base/stage-maps.pem" ]]; then
+  "$base/bun" "$base/checkout/packages/web/src/stage-maps.ts" "$base/reports/$run/result.json" "$base/stage-maps.pem" ||
+    echo 'Stage source mapping failed; retaining generated positions.' >&2
+fi
+if [[ "$mode" == all ]]; then
+  timeout 600s bash "$base/checkout/packages/web/ops/dev-replay.sh" "$run" ||
+    echo 'Development diagnostics unavailable; keeping the original Stage evidence.' >&2
+fi

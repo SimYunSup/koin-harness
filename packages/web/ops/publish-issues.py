@@ -190,6 +190,43 @@ def findings(paths):
     return grouped
 
 
+def source_links(error, sha):
+    if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha):
+        return []
+    links = []
+    for frame in error.get("frames") or []:
+        position = frame.get("original") if isinstance(frame, dict) else None
+        if not isinstance(position, str):
+            continue
+        match = re.fullmatch(r"(apps/web/src/(?:[\w.$@-]+/)*[\w.$@-]+\.[jt]sx?):([1-9]\d{0,6}):([1-9]\d{0,6})", position)
+        if not match or any(part in (".", "..") for part in match[1].split("/")):
+            continue
+        link = f"[`{position}`](https://github.com/{REPO}/blob/{sha}/{quote(match[1])}#L{match[2]})"
+        if link not in links:
+            links.append(link)
+        if len(links) == 5:
+            break
+    return links
+
+
+def development_summary(directory, report, candidate):
+    sha = report.get("appSha")
+    if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha):
+        return None
+    index = next(i for i, item in enumerate(report["candidates"], 1) if item is candidate)
+    path = directory / f"dev-replay-{index}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(data, dict) or data.get("schemaVersion") != 1 or data.get("appSha") != sha
+            or data.get("candidate") != index or data.get("runId") != report["runId"]):
+        return None
+    if data.get("status") == "completed" and isinstance(data.get("hydration"), bool):
+        return "하이드레이션 불일치 확인" if data["hydration"] else "하이드레이션 불일치 미관찰"
+    return {"diverged": "경로 불일치", "blocked": "실행 차단"}.get(data.get("status"))
+
+
 def render(key, finding, previous, save_screenshot):
     sig, view = finding["signature"], finding["view"]
     problem = PROBLEMS[sig][0]
@@ -215,6 +252,17 @@ def render(key, finding, previous, save_screenshot):
             where, function = plain(error.get("location"), 200), plain(error.get("function"), 120)
             if where:
                 lines.append(f"  - 위치: `{where}`" + (f" (`{function}`)" if function else ""))
+            components = error.get("components")
+            if isinstance(components, list):
+                names = [item for item in components[:12] if isinstance(item, str) and re.fullmatch(r"[A-Z][A-Za-z0-9_$]{0,79}", item)]
+                if names:
+                    lines.append(f"  - React 컴포넌트: `{' ← '.join(names)}`")
+            for link in source_links(error, report.get("appSha")):
+                lines.append(f"  - 원본: {link}")
+        if sig == "uncaught-error-reported":
+            summary = development_summary(directory, report, candidate)
+            if summary:
+                lines.append(f"- 같은 커밋 개발 모드: {summary}")
         if candidate.get("expected") in MISSING_UI:
             lines.append(f"- 확인되지 않은 요소: {MISSING_UI[candidate['expected']]}")
         for field, caption in (("surfaces", "확인된 화면 유형"), ("capabilities", "확인된 UI")):

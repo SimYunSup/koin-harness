@@ -10,13 +10,16 @@ import { confirmStagePassword, passwordPromptExpression } from './web-screen-aut
 
 export type Viewport = 'desktop' | 'mobile';
 
-/** What a blocked Sentry envelope said about one uncaught error. */
+/** An uncaught error observed by the debugger or the app's Sentry tunnel. */
 export interface ErrorReport {
   type?: string;
   message?: string;
   location?: string;
   function?: string;
   transaction?: string;
+  /** Deployment assets only, innermost first, one-based path:line:column. */
+  frames?: { location: string; function?: string; original?: string }[];
+  components?: string[];
 }
 
 /** Requests the guard blocked or saw fail, by kind. */
@@ -178,17 +181,57 @@ interface SentryFrame {
 }
 
 interface SentryEvent {
+  extra?: { reactComponents?: unknown };
   exception?: { values?: { type?: string; value?: string; stacktrace?: { frames?: SentryFrame[] } }[] };
   logentry?: { formatted?: string; message?: string };
   message?: string;
   transaction?: string;
 }
 
-/**
- * What a blocked Sentry envelope says about its error: exception type and message, the innermost
- * app frame and the route. Lets an issue name the error instead of only counting it.
- */
-export function sentryError(envelope: unknown): ErrorReport {
+const FRAME_LIMIT = 64;
+const COMPONENT_LIMIT = 32;
+
+function addFrame(
+  frames: NonNullable<ErrorReport['frames']>,
+  origin: string,
+  url: string | undefined,
+  line: number | undefined,
+  column: number | undefined,
+  name: string | undefined,
+) {
+  if (typeof url !== 'string' || (!url.startsWith('/') && !url.startsWith(`${origin}/`))) return;
+  const path = url.slice(url.startsWith('/') ? 0 : origin.length).split(/[?#]/, 1)[0];
+  if (!/^\/assets\/[A-Za-z0-9_.-]{1,255}\.js$/.test(path)) return;
+  if (!line || !column || !Number.isSafeInteger(line) || !Number.isSafeInteger(column) || line < 1 || column < 1)
+    return;
+  const location = `${path}:${line}:${column}`;
+  frames.push(
+    typeof name === 'string' && name.length <= 120 && /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(name)
+      ? { location, function: name }
+      : { location },
+  );
+}
+
+// React's development hydration diff includes rendered text, props and URLs. Keep only
+// component identifiers, never the diff itself, even when it starts beyond the message cap.
+const HYDRATION = /^(?:Error: )?(?:Hydration failed|A tree hydrated|Text content does not match server-rendered HTML)/;
+
+function hydrationComponents(message: string) {
+  const components: string[] = [];
+  for (const match of message.matchAll(/^[ \t]+<([A-Z][A-Za-z0-9_$]{0,79})(?=[ \t/>])/gm)) {
+    components.push(match[1]);
+    if (components.length === COMPONENT_LIMIT) break;
+  }
+  if (!components.length) {
+    for (const match of message.matchAll(/^[ \t]+at ([A-Z][A-Za-z0-9_$]{0,79})(?= \(|\r?$)/gm)) {
+      components.push(match[1]);
+      if (components.length === COMPONENT_LIMIT) break;
+    }
+  }
+  return components.length ? components : undefined;
+}
+
+export function sentryError(envelope: unknown, origin: string): ErrorReport {
   const lines = String(envelope ?? '').split('\n');
   for (let index = 0; index < lines.length - 1; index += 1) {
     let header: { type?: string } | null;
@@ -207,14 +250,27 @@ export function sentryError(envelope: unknown): ErrorReport {
     const exception = event?.exception?.values?.at(-1);
     const frames: SentryFrame[] = Array.isArray(exception?.stacktrace?.frames) ? exception.stacktrace.frames : [];
     const frame = frames.findLast((item) => item?.in_app !== false) ?? frames.at(-1);
-    const file = frame && (URL.parse(frame.abs_path ?? frame.filename ?? '')?.pathname ?? frame.filename);
+    const file = frame && URL.parse(frame.abs_path ?? frame.filename ?? '', origin)?.pathname;
+    const stack: NonNullable<ErrorReport['frames']> = [];
+    // Sentry puts the innermost frame last. Keep same-origin vendor chunks too.
+    for (let i = frames.length - 1; i >= 0 && stack.length < FRAME_LIMIT; i--) {
+      const item = frames[i];
+      if (item) addFrame(stack, origin, item.abs_path ?? item.filename, item.lineno, item.colno, item.function);
+    }
+    const message = exception?.value ?? event?.logentry?.formatted ?? event?.logentry?.message ?? event?.message;
+    const hydration = typeof message === 'string' && HYDRATION.test(message);
+    const components = event?.extra?.reactComponents;
+    const names = Array.isArray(components)
+      ? components
+          .slice(0, COMPONENT_LIMIT)
+          .filter((value) => typeof value === 'string' && /^[A-Z][\w$]{0,79}$/.test(value))
+      : [];
     return Object.fromEntries(
       Object.entries({
         type: clip(exception?.type, 80),
-        message: clip(
-          exception?.value ?? event?.logentry?.formatted ?? event?.logentry?.message ?? event?.message,
-          300,
-        ),
+        message: clip(hydration ? message.split('\n', 1)[0] : message, 300),
+        components: names.length ? names : hydration ? hydrationComponents(message) : undefined,
+        frames: stack.length ? stack : undefined,
         location: frame ? clip(`${file ?? '?'}:${frame.lineno ?? '?'}:${frame.colno ?? '?'}`, 200) : undefined,
         function: clip(frame?.function, 120),
         transaction: clip(event?.transaction, 120),
@@ -228,9 +284,10 @@ export function sentryError(envelope: unknown): ErrorReport {
  * What the debugger says about an uncaught page exception. The harness does not depend on the app
  * reporting its own errors: without this, a page whose error reporting is off or broken looks healthy.
  */
-export function pageException(details: ExceptionDetails): ErrorReport {
+export function pageException(details: ExceptionDetails, origin: string): ErrorReport {
   const { exception } = details;
-  const [summary = ''] = (exception?.description ?? '').split('\n');
+  const description = exception?.description ?? (typeof exception?.value === 'string' ? exception.value : details.text);
+  const [summary = ''] = (description ?? '').split('\n', 1);
   const type = exception?.className;
   const message =
     (type && summary.startsWith(`${type}: `) ? summary.slice(type.length + 2) : summary) ||
@@ -239,14 +296,26 @@ export function pageException(details: ExceptionDetails): ErrorReport {
   const url = frame?.url || details.url;
   const line = frame?.lineNumber ?? details.lineNumber;
   const column = frame?.columnNumber ?? details.columnNumber;
+  const frames: NonNullable<ErrorReport['frames']> = [];
+  for (const call of details.stackTrace?.callFrames ?? []) {
+    if (call.lineNumber !== undefined && call.columnNumber !== undefined) {
+      addFrame(frames, origin, call.url, call.lineNumber + 1, call.columnNumber + 1, call.functionName);
+      if (frames.length === FRAME_LIMIT) break;
+    }
+  }
+  if (!frame && line !== undefined && column !== undefined) {
+    addFrame(frames, origin, url, line + 1, column + 1, undefined);
+  }
   return Object.fromEntries(
     Object.entries({
       type: clip(type, 80),
       message: clip(message, 300),
+      components: description && HYDRATION.test(description) ? hydrationComponents(description) : undefined,
+      frames: frames.length ? frames : undefined,
       // CDP positions are zero-based; reports use the one-based positions a stack trace prints.
       location:
         url && line !== undefined
-          ? clip(`${URL.parse(url)?.pathname ?? url}:${line + 1}:${(column ?? 0) + 1}`, 200)
+          ? clip(`${URL.parse(url, origin)?.pathname ?? '?'}:${line + 1}:${(column ?? 0) + 1}`, 200)
           : undefined,
       function: clip(frame?.functionName, 120),
     }).filter(([, value]) => value !== undefined),
@@ -534,7 +603,7 @@ export async function guardPage(
   const requestLog = new Map<string, number>();
   // One entry per counted `reportedError`, so counter snapshots slice the errors between them.
   const reportedErrors: ErrorReport[] = [];
-  const lastSeen = new Map<string, { source: string; at: number }>();
+  const lastSeen = new Map<string, { source: string; at: number; report: ErrorReport }>();
   let blockedScripts = 0;
   const note = (key: string) => {
     if (requestLog.has(key) || requestLog.size < REQUEST_LOG_LIMIT) requestLog.set(key, (requestLog.get(key) ?? 0) + 1);
@@ -553,8 +622,16 @@ export async function guardPage(
     const identity = `${error.type ?? ''}\n${error.message ?? ''}`;
     const earlier = lastSeen.get(identity);
     const now = Date.now();
-    lastSeen.set(identity, { source, at: now });
-    if (earlier && earlier.source !== source && now - earlier.at < SAME_ERROR_MS) return;
+    if (earlier && earlier.source !== source && now - earlier.at < SAME_ERROR_MS) {
+      earlier.source = source;
+      earlier.at = now;
+      if (error.frames && error.frames.length > (earlier.report.frames?.length ?? 0)) {
+        earlier.report.frames = error.frames;
+      }
+      if (error.components) earlier.report.components ??= error.components;
+      return;
+    }
+    lastSeen.set(identity, { source, at: now, report: error });
     counters.reportedError += 1;
     reportedErrors.push(error);
     note(source === 'app' ? 'reported-error POST /monitoring' : 'uncaught-exception');
@@ -613,7 +690,7 @@ export async function guardPage(
       if (disposition !== 'background') note(`${disposition} ${request.method} ${requestWhere(request.url, origin)}`);
       // The blocked Sentry envelope still tells us the page hit an uncaught error; only item types are read.
       else if (URL.parse(request.url)?.pathname === '/monitoring' && /"type":"event"/.test(request.postData ?? '')) {
-        reportError(sentryError(request.postData), 'app');
+        reportError(sentryError(request.postData, origin), 'app');
       }
       void cdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }).catch(fail);
     }
@@ -648,7 +725,9 @@ export async function guardPage(
     counters.navigation += 1;
     note(`window-open ${requestWhere(url, origin)}`);
   });
-  cdp.on('Runtime.exceptionThrown', ({ exceptionDetails }) => reportError(pageException(exceptionDetails), 'debugger'));
+  cdp.on('Runtime.exceptionThrown', ({ exceptionDetails }) =>
+    reportError(pageException(exceptionDetails, origin), 'debugger'),
+  );
   cdp.on('Page.javascriptDialogOpening', ({ type }) => {
     counters.navigation += 1;
     note(`dialog ${type}`);
