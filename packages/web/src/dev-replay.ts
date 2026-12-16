@@ -207,7 +207,11 @@ async function main() {
         // Node may otherwise bind only ::1 while Bun resolves localhost to 127.0.0.1 in Docker.
         config.server.host = '127.0.0.1';
         config.plugins.unshift({name: 'react-dev-replay', enforce: 'pre', transform(code, id, options) {
-          if (!options?.ssr && id.split('?')[0].endsWith('/src/client.tsx')) return (${instrumentClient})(code);
+          if (!options?.ssr && id.split('?')[0].endsWith('/src/client.tsx')) {
+            // With HMR disabled TanStack does not load @vite/client. Install Vite's public
+            // defines before sentryClient and the rest of the application evaluate.
+            return "import '/@vite/env';\\n" + (${instrumentClient})(code);
+          }
         }});
         return config;
       };`,
