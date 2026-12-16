@@ -101,6 +101,7 @@ export async function stageConfig(
   const target = path.join(webDir, 'src/utils/ssr/apiTarget.ts').replaceAll('\\', '/');
   const credentialPaths = allowLogin ? [LOGIN_PATH, REAUTH_PATH] : [];
   const module = `import * as actual from ${JSON.stringify(target)};
+    export * from ${JSON.stringify(target)};
     import {env} from 'cloudflare:workers';
     export function getApiBaseUrl() {
       const base = actual.getApiBaseUrl();
