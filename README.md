@@ -51,7 +51,7 @@ KOIN 앱 파일이 필요한 테스트는 `KOIN_CHECKOUT`에 BCSD_united 체크�
 - 웹: Chrome, 지정 커밋의 BCSD_united 체크아웃
 - Android: `gh` 로그인(KOIN_ANDROID Actions 조회)
 - iOS: macOS·Xcode·Maestro, KOIN_iOS 체크아웃
-- Stage 탐색: `omp` 로그인과 `WEB_EXPLORE_MODEL`
+- Stage [자율 탐색](docs/harness.md#자율-탐색): `omp` 로그인과 `WEB_EXPLORE_MODEL`
 - 자동 수정 검증: Linux Docker([packages/autofix/README.md](packages/autofix/README.md))
 - PR 리뷰 봇 빌드: Bun 1.3.14, `pnpm --filter @koin-harness/pr-review-bot build`. Linux x64 실행 파일은 `packages/pr-review-bot/dist/pr-review-bot`에 생성된다. 실행 호스트에는 Node나 Bun이 필요 없다.
 

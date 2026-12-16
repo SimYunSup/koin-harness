@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+    />
+    <title>목표 탐색 보고서</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0 auto;
+        max-width: 1080px;
+        padding: clamp(18px, 5vw, 56px);
+        background: #f5f6f8;
+        color: #19263c;
+        font:
+          16px/1.55 system-ui,
+          sans-serif;
+        overflow-wrap: anywhere;
+      }
+      header,
+      summary,
+      li {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      header {
+        justify-content: space-between;
+        border-bottom: 2px solid;
+        padding-bottom: 20px;
+      }
+      h1,
+      h2,
+      p,
+      ol {
+        margin: 0;
+      }
+      h1 {
+        font-size: 1.6rem;
+        letter-spacing: -0.04em;
+      }
+      h2 {
+        font-size: 1.25rem;
+      }
+      p,
+      small {
+        color: #53617a;
+      }
+      label {
+        cursor: pointer;
+      }
+      input {
+        max-width: 100%;
+      }
+      input::file-selector-button {
+        color: white;
+        background: #254baa;
+        border: none;
+        border-radius: 7px;
+        padding: 12px 16px;
+        margin-right: 10px;
+        cursor: pointer;
+      }
+      section {
+        margin-top: 32px;
+      }
+      details {
+        background: white;
+        border: 1px solid #d9dee9;
+        border-radius: 10px;
+        margin-top: 12px;
+      }
+      summary {
+        padding: 16px;
+        cursor: pointer;
+      }
+      summary::before {
+        content: '+';
+        color: #254baa;
+        font: bold 20px monospace;
+      }
+      details[open] summary::before {
+        content: '−';
+      }
+      summary strong {
+        flex: 1 1 180px;
+      }
+      details p {
+        margin: 0 16px 12px;
+      }
+      ol {
+        padding: 0;
+      }
+      li {
+        padding: 16px;
+        border-top: 1px solid #e8ebf1;
+        align-items: baseline;
+      }
+      li strong {
+        flex: 1 1 150px;
+      }
+      dl {
+        margin: 0;
+        display: grid;
+        grid-template-columns: auto 1fr;
+        gap: 4px 16px;
+        flex-basis: 100%;
+        font-size: 0.93rem;
+      }
+      dt {
+        color: #596781;
+      }
+      dd {
+        white-space: pre-wrap;
+        margin: 0;
+      }
+      span {
+        font-size: 0.83rem;
+        font-weight: 650;
+        border-radius: 6px;
+        padding: 3px 10px;
+        background: #edf1f7;
+        color: #445471;
+      }
+      .pass {
+        background: #dff6ee;
+        color: #096247;
+      }
+      .fail,
+      .error {
+        background: #ffe8e7;
+        color: #a02628;
+      }
+      .skipped {
+        background: #fff0d0;
+        color: #834800;
+      }
+      nav {
+        padding-top: 18px;
+        display: flex;
+        gap: 20px;
+        flex-wrap: wrap;
+      }
+      [hidden] {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>목표 탐색 보고서</h1>
+        <p>탐색 JSON을 선택하세요. 파일은 이 브라우저에서만 읽습니다.</p>
+      </div>
+      <input type="file" multiple accept=".json" aria-label="탐색 결과 선택" />
+    </header>
+    <nav hidden>
+      <strong id="counts"></strong>
+      <label><input type="checkbox" /> 실패 · 오류 · 미실행 단계만</label>
+    </nav>
+    <main aria-live="polite"></main>
+    <script>
+      const labels = { pass: '통과', fail: '실패', error: '실행 오류', skipped: '미실행', observed: '관찰' };
+      const files = document.querySelector('[type=file]');
+      const filter = document.querySelector('[type=checkbox]');
+      const main = document.querySelector('main');
+      const nav = document.querySelector('nav');
+      function add(parent, tag, text, style) {
+        const el = document.createElement(tag);
+        if (text != null) el.textContent = text;
+        if (style) el.className = style;
+        parent.append(el);
+        return el;
+      }
+      function exploration(report) {
+        const purposes = {
+          'follow-detail': '세부 정보 찾기',
+          'compare-options': '선택지 비교',
+          'check-return': '복귀 상태 확인',
+        };
+        const runs = [];
+        let start;
+        for (const row of report.trace) {
+          const journey = row.journey;
+          if (!runs.length || start !== journey?.start) {
+            start = journey?.start;
+            runs.push({
+              name: journey
+                ? `${journey.origin} · ${journey.intent ?? row.action} · ${purposes[journey.objective]}`
+                : '탐색 경로',
+              steps: [],
+            });
+          }
+          runs.at(-1).steps.push({
+            action: `${row.from} · ${row.action} ${row.intent ?? ''}`,
+            expected: '',
+            actual: `${row.to ?? '이동 중단'} · ${row.outcome}${row.blocked ? ' · 정책 제한 또는 읽기 실패' : ''}`,
+            status:
+              row.outcome === 'unsettled'
+                ? 'error'
+                : row.blocked || row.outcome === 'stale-control'
+                  ? 'skipped'
+                  : 'observed',
+          });
+        }
+        if (report.candidates.length) {
+          runs.push({
+            name: '발견 후보와 독립 재현',
+            steps: report.candidates.map((candidate) => ({
+              action: `${candidate.view} · ${candidate.signature}`,
+              expected: candidate.expected ?? '',
+              actual: `${candidate.status} · ${candidate.replay}`,
+              status: candidate.status === 'reproduced' ? 'fail' : 'observed',
+            })),
+          });
+        }
+        if (!runs.length)
+          runs.push({
+            name: '시작 상태',
+            steps: [
+              {
+                action: '탐색',
+                expected: '',
+                actual: report.termination,
+                status: report.status === 'harness-error' ? 'error' : 'skipped',
+              },
+            ],
+          });
+        return {
+          title: `KOIN 자율 탐색 · ${report.status} · ${report.termination}`,
+          runs,
+          startedAt: report.startedAt,
+          appSha: report.appSha,
+        };
+      }
+      function showReport(section, report) {
+        if (typeof report.title !== 'string' || !Array.isArray(report.runs) || !report.runs.length) throw Error();
+        add(section, 'h2', report.title);
+        const revision = report.sha ?? report.appSha ?? report.stageSha;
+        const context = [
+          report.basis === 'reference' && '참고 결과',
+          report.captured ?? report.startedAt,
+          revision && `버전 ${revision}`,
+        ].filter(Boolean);
+        if (context.length) add(section, 'p', context.join(' · '));
+        if (typeof report.reproduction === 'string') add(section, 'p', `재현: ${report.reproduction}`);
+        if (report.missedBranches?.length) add(section, 'p', `미탐색: ${report.missedBranches.join(', ')}`);
+        for (const run of report.runs) {
+          if (typeof run.name !== 'string' || !Array.isArray(run.steps) || !run.steps.length) throw Error();
+          const panel = add(section, 'details');
+          const heading = add(panel, 'summary');
+          add(heading, 'strong', run.name);
+          if (run.reproduction) add(panel, 'p', `재현: ${run.reproduction}`);
+          if (run.missedBranches?.length) add(panel, 'p', `미탐색: ${run.missedBranches.join(', ')}`);
+          const list = add(panel, 'ol');
+          const counts = new Map();
+          for (const [i, step] of run.steps.entries()) {
+            const { action, input, expected, actual, status } = step;
+            if (
+              ![action, expected, actual, status].every((v) => typeof v === 'string') ||
+              !Object.hasOwn(labels, status)
+            )
+              throw Error();
+            counts.set(status, (counts.get(status) ?? 0) + 1);
+            const row = add(list, 'li');
+            add(row, 'small', String(i + 1).padStart(2, '0'));
+            add(row, 'strong', action);
+            add(row, 'span', labels[status], status);
+            const facts = add(row, 'dl');
+            for (const [key, value] of [
+              ['입력', input],
+              ['기대', expected],
+              ['실제', actual],
+            ]) {
+              if (value == null || value === '') continue;
+              add(facts, 'dt', key);
+              add(facts, 'dd', value);
+            }
+          }
+          for (const [status, count] of counts) add(heading, 'span', `${labels[status]} ${count}`, status);
+          panel.open = section.querySelector('details') === panel || counts.has('fail') || counts.has('error');
+        }
+      }
+      function applyFilter() {
+        let shown = 0;
+        const rows = main.querySelectorAll('li');
+        for (const row of rows) {
+          row.hidden = filter.checked && !row.querySelector('.fail,.error,.skipped');
+          if (!row.hidden) shown++;
+        }
+        for (const panel of main.querySelectorAll('details')) {
+          panel.hidden = !panel.querySelector('li:not([hidden])');
+          if (filter.checked && !panel.hidden) panel.open = true;
+        }
+        nav.hidden = !rows.length;
+        document.querySelector('#counts').textContent = `전체 ${rows.length}단계 중 ${shown}단계 표시`;
+      }
+      filter.onchange = applyFilter;
+      files.onchange = async () => {
+        const sections = Array.from(files.files, (file) => {
+          const section = document.createElement('section');
+          add(section, 'small', file.name);
+          return { section, file };
+        });
+        main.replaceChildren(...sections.map((item) => item.section));
+        filter.checked = false;
+        nav.hidden = true;
+        for (const { section, file } of sections) {
+          try {
+            showReport(section, exploration(JSON.parse(await file.text())));
+          } catch {
+            section.replaceChildren();
+            add(section, 'p', `${file.name}: 목표 탐색 JSON 형식을 확인하세요.`, 'error');
+          }
+        }
+        applyFilter();
+      };
+    </script>
+  </body>
+</html>

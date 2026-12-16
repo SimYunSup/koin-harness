@@ -19,6 +19,7 @@ import type {
 } from './web-explore-browser.ts';
 import { createPlanner, DEPLOYED_STAGE, plannerView, validateDecision } from './web-explore-policy.ts';
 import type {
+  Journey,
   Planner,
   PlannerAction,
   PlannerChoices,
@@ -67,10 +68,11 @@ export type ControlLabel = Pick<ControlRow, 'intent' | 'role' | 'region'>;
 /** Blocked or failed requests one load or step caused, by counter; only non-zero counts. */
 export type BlockedDelta = Partial<Record<'mutation' | 'navigation' | 'failedRead', number>>;
 
-export type StepOutcome = 'policy-blocked' | 'stale-control' | 'changed' | 'unchanged';
+export type StepOutcome = 'policy-blocked' | 'stale-control' | 'changed' | 'unchanged' | 'unsettled';
 
 /** One explored step as the report keeps it: normalized views and control labels only. */
 export interface TraceRow {
+  journey?: Journey;
   action: PlannerAction;
   goal: PlannerGoal;
   intent: string | null;
@@ -759,6 +761,10 @@ export async function explore<S extends ExploreSession>({
       let index = 0;
       let consecutiveRejections = 0;
       let promptIntent: Step | undefined;
+      let journey: Journey | undefined;
+      let recovery = false;
+      // Local to this entry. Never send raw URLs or state keys to the model.
+      const exhausted = new Map<string, Set<PlannerAction | number>>();
       while (index < segment.budget && used < steps) {
         if (budgeted(found) >= MAX_CANDIDATES) {
           end = 'candidate-budget';
@@ -769,23 +775,38 @@ export async function explore<S extends ExploreSession>({
           break;
         }
         const left = Math.min(segment.budget - index, steps - used);
-        const available = availableActions(
+        const available: PlannerChoices = availableActions(
           before,
           attempts,
           memory,
           left <= Math.max(3, Math.ceil(segment.budget / 4)),
           skipRoutes,
         );
+        const stateKey = () => JSON.stringify([fingerprint(before), before.scrollTop, before.controls]);
+        const key = exhausted.size ? stateKey() : undefined;
+        const stalled = key && exhausted.get(key);
+        if (stalled) {
+          available.controls = available.controls.filter(({ id }) => !stalled.has(id));
+          available.actions = available.actions.filter((action) =>
+            action === 'click' ? available.controls.length > 0 : !stalled.has(action),
+          );
+        }
         if (!available.actions.some((action) => action !== 'stop')) {
           end = 'no-controls';
           break;
         }
         let decision: PlannerDecision;
         try {
-          decision = validateDecision(
-            await planner(plannerView(before, available, trace, left, visitedViews())),
+          const view = plannerView(
+            before,
             available,
+            trace.slice(Math.max(traceStart, trace.length - 10)),
+            left,
+            visitedViews(),
+            journey,
+            recovery,
           );
+          decision = validateDecision(await planner(view), view);
         } catch (error) {
           if (signal?.aborted) {
             end = 'timeout';
@@ -821,6 +842,14 @@ export async function explore<S extends ExploreSession>({
               (item) => item.intent === control.intent && item.role === control.role && item.region === control.region,
             ).length;
         const step: Step = { action: decision.action, goal: decision.goal, control, occurrence };
+        if (decision.objective !== 'continue') {
+          journey = {
+            start: trace.length + 1,
+            origin: before.view,
+            intent: control?.intent ?? null,
+            objective: decision.objective,
+          };
+        }
         const attempt: Attempt = {
           href: before.href,
           action: step.action,
@@ -837,7 +866,19 @@ export async function explore<S extends ExploreSession>({
             end = 'timeout';
             break;
           }
-          if (!sweep) throw error;
+          if (!sweep) {
+            if (
+              !(
+                error instanceof Error &&
+                /^Timed out after \d+ms waiting for settled exploration UI$/.test(error.message)
+              )
+            )
+              throw error;
+            trace.push({ ...traceRow(step, before, undefined, 'unsettled', null, undefined), journey });
+            attempt.blocked = true;
+            end = 'unavailable';
+            break;
+          }
           // A screen that never settles after a step ends only that screen; the sweep goes on in a fresh browser.
           end = 'unavailable';
           // Harness step labels only (e.g. which wait timed out); never page content.
@@ -846,6 +887,13 @@ export async function explore<S extends ExploreSession>({
         }
         const { after, outcome, blocked, reportedErrors } = result;
         const row = traceRow(step, before, after, outcome, blocked, reportedErrors);
+        row.journey = journey;
+        recovery = Boolean(blocked) || outcome !== 'changed';
+        if (recovery && !blocked) {
+          const actions = stalled || new Set<PlannerAction | number>();
+          actions.add(decision.action === 'click' ? decision.control : decision.action);
+          if (!stalled) exhausted.set(key ?? stateKey(), actions);
+        }
         if (sweep) row.entry = segment.entry;
         trace.push(row);
         if (!after) {
@@ -879,6 +927,8 @@ export async function explore<S extends ExploreSession>({
             prefix = [];
             traceStart = trace.length;
             promptIntent = undefined;
+            journey = undefined;
+            recovery = false;
           } catch {
             end = signal?.aborted ? 'timeout' : 'unavailable';
             await closeSession();
@@ -905,6 +955,13 @@ export async function explore<S extends ExploreSession>({
         before = after;
       }
       if (!sweep) {
+        // Retry from a clean origin, never from the unobserved destination. The failed action
+        // stays withheld and the next replay prefix starts in the new session.
+        if (end === 'unavailable' && used < steps && segments.length < 3) {
+          await closeSession();
+          segments.push({ entry: undefined, budget: steps - used });
+          continue;
+        }
         termination = end;
         break;
       }
@@ -1216,12 +1273,12 @@ async function main() {
       steps: { type: 'string' },
       'all-screens': { type: 'boolean', default: false },
       screen: { type: 'string', multiple: true },
-      'steps-per-entry': { type: 'string', default: '6' },
+      'steps-per-entry': { type: 'string' },
       'deployed-stage': { type: 'boolean', default: false },
       port: { type: 'string', default: '3000' },
     },
   });
-  const stepsPerEntry = Number(values['steps-per-entry']);
+  const stepsPerEntry = Number(values['steps-per-entry'] ?? '6');
   // `--screen` narrows the sweep to catalogued paths, e.g. to recheck one finding.
   const catalogued = values['all-screens'] ? await screenEntries(values.access) : undefined;
   const entries = values.screen ? catalogued?.filter((entry) => values.screen?.includes(entry)) : catalogued;
@@ -1406,7 +1463,7 @@ async function main() {
 if (import.meta.main) {
   main().catch(() => {
     console.error(
-      `Stage web exploration could not start. ${USAGE}\nSet WEB_EXPLORE_MODEL, log in via OMP on the runner, and use a clean checkout and a new git-ignored output directory.`,
+      `Stage web exploration could not start. ${USAGE}\nUse a clean checkout and a new git-ignored output directory. Planner runs also require WEB_EXPLORE_MODEL and OMP login.`,
     );
     process.exitCode = 1;
   });

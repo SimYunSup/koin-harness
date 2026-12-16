@@ -172,6 +172,19 @@ pnpm development:explore --checkout . --deployed-stage \
 
 인증 탐색은 `--access authenticated`와 승인된 Stage 테스트 계정의 `KOIN_STAGE_LOGIN_ID`, `MAESTRO_USER_PASSWORD`를 실행 환경에 지정한다. 보호된 동작에 필요한 인증 외에 게시·신고·비밀번호 변경 저장 등은 실행하지 않는다. 새 출력 경로마다 `result.json`을 확인한다. `reproduced`는 재현된 후보, `suspected`는 미재현 후보, `no-candidates`는 탐색 범위에서 찾지 못한 상태, `harness-error`는 실행 실패다. 인증 탐색 화면은 캡처하지 않는다.
 
+### 자율 탐색
+
+경로나 기능을 정하지 않고 시작하려면 `--all-screens`와 `--screen`을 생략한다. 아래 예시는 이전 실행에서 덜 방문한 진입점에서 시작해 최대 30번 행동한다.
+
+```sh
+pnpm development:explore --checkout . --deployed-stage --viewport mobile \
+  --steps 30 --out .runs/free-01
+```
+
+모델이 현재 화면에서 관심 대상을 고르고 세부 정보 찾기·선택지 비교·돌아왔을 때 상태 확인 중 탐색 목적을 정한다. 목적과 출발 화면을 유지하면서 다음 행동을 고르고, 변화가 없거나 막히면 다른 조작을 시도하거나 돌아간다. 탐색 목적은 테스트의 통과 조건이 아니다. 판정과 재현은 기존 관찰 규칙을 따른다.
+
+루트 `report.html`에서 `.runs/free-01/result.json`을 열어 목적별 경로와 재현 결과를 본다. `Exploration report` 워크플로는 수동으로 GitHub Pages에 뷰어만 배포한다. 실행 결과는 브라우저에서만 읽는다.
+
 ### 정기 러너
 
 Rocky Desktop의 전용 QA 계정 cron이 `~/.local/share/koin-stage-qa/daily`(`packages/web/ops/daily.sh`)를 실행한다. 실행 시각에 따라 로그인·비로그인 × 모바일·데스크톱 조합을 돌아가며 `run`(`packages/web/ops/run.sh`)이 고정 Playwright 이미지의 Docker 컨테이너에서 배포된 Stage의 모든 화면을 탐색한다. 결과는 체크아웃의 `.runs/<run>`(호스트의 `~/.local/share/koin-stage-qa/reports/<run>`)에 남는다. 같은 Stage 배포·접근·화면 크기에서는 이전 실행이 시도한 화면을 진입점으로 다시 열지 않는다. 다른 화면에서 그 화면으로 이동하는 것은 막지 않는다. 열린 이슈가 없는 모든 화면을 한 번씩 시도하면 다음 실행부터 처음부터 다시 돈다. 이때 플래너는 이전 실행에서 덜 누른 컨트롤을 먼저 고른다. 재현된 후보는 `publish-issues`(`packages/web/ops/publish-issues.py`)가 `whatever-thinking-ai` 계정으로 BCSD_united 이슈를 만든다. 열린 이슈의 경로는 다음 탐색에서 열지도, 이동하지도 않는다. 이어서 `fix-findings`(`packages/web/ops/fix-findings.py`)가 등록 후 7일이 지난 미해결 이슈의 수정 패치를 만들고, 체크아웃의 `packages/autofix/src/stage-gh-pr.mjs`가 독립 검증한 뒤에만 봇 fork에서 PR을 연다.

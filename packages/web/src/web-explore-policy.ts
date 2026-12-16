@@ -146,16 +146,31 @@ export interface VisitedView {
   visits: number;
 }
 
+const objectives = ['follow-detail', 'compare-options', 'check-return'] as const;
+type Objective = (typeof objectives)[number];
+
+export interface Journey {
+  start: number;
+  origin: string;
+  intent: string | null;
+  objective: Objective;
+}
+
 export interface PlannerView extends PlannerChoices {
   view: string;
   capabilities: string[];
   recent: PlannerMove[];
+  journey?: Journey;
+  surfaces: string[];
+  dialog: boolean;
+  recovery: boolean;
   visitedViews: VisitedView[];
   stepsLeft: number;
 }
 
 /** A planner reply. The fields are only what the planner claims until `validateDecision` has checked them. */
 export interface PlannerDecision {
+  objective: Objective | 'continue';
   action: PlannerAction;
   control: number;
   goal: PlannerGoal;
@@ -175,14 +190,20 @@ const GOALS_FOR_ACTION: Record<PlannerAction, PlannerGoal[]> = {
 };
 
 export function plannerView(
-  state: Pick<PlannerView, 'view' | 'capabilities'>,
+  state: Pick<PlannerView, 'view' | 'capabilities' | 'surfaces'> & { shownDialog: boolean },
   available: PlannerChoices,
   trace: PlannerMove[],
   stepsLeft: number,
   visitedViews: VisitedView[] = [],
+  journey?: Journey,
+  recovery = false,
 ): PlannerView {
   return {
     view: state.view,
+    surfaces: state.surfaces,
+    dialog: state.shownDialog,
+    journey,
+    recovery,
     controls: available.controls.map(({ id, role, intent, region, state, expectation, repeated, tried }) => ({
       id,
       role,
@@ -195,22 +216,18 @@ export function plannerView(
     })),
     actions: available.actions,
     capabilities: state.capabilities,
-    recent: trace
-      .slice(-10)
-      .map(({ action, goal, intent, from, to, outcome }) => ({ action, goal, intent, from, to, outcome })),
+    recent: trace.map(({ action, goal, intent, from, to, outcome }) => ({ action, goal, intent, from, to, outcome })),
     visitedViews,
     stepsLeft,
   };
 }
 
-export function validateDecision(
-  decision: PlannerDecision | null,
-  available: { actions: PlannerAction[]; controls: { id: number }[] },
-): PlannerDecision {
+export function validateDecision(decision: PlannerDecision | null, available: PlannerView): PlannerDecision {
   if (
     decision === null ||
     typeof decision !== 'object' ||
-    Object.keys(decision).sort().join(',') !== 'action,control,goal' ||
+    Object.keys(decision).sort().join(',') !== 'action,control,goal,objective' ||
+    (decision.objective === 'continue' ? !available.journey : !objectives.includes(decision.objective)) ||
     !available.actions.includes(decision.action) ||
     !GOALS_FOR_ACTION[decision.action]?.includes(decision.goal) ||
     !Number.isSafeInteger(decision.control) ||
@@ -318,10 +335,12 @@ export function createPlanner({ model, signal, executable, request = ompResponse
         instructions:
           'You are testing a campus web app as an ordinary visitor, hunting for bugs nobody has found yet. Use only available action enums and control IDs. ' +
           'Use roles, intent and state to infer what visible controls offer. `tried` counts how often a control was already pressed in this and earlier runs; ' +
-          '`visitedViews` counts how often each view was already reached. Strongly prefer untried controls and controls likely to reach unvisited views; ' +
-          'leave views you have already covered, scroll to reveal more controls, then inspect or compare reversible options. ' +
+          'Choose your own user task from visible controls, not a tour of unrelated pages. Start with an untried branch; visitedViews includes previous runs. ' +
+          'Choose objective follow-detail to follow one item to useful information, compare-options to try alternatives and inspect their effects, or check-return to leave and return to the original state. ' +
+          'With an active journey choose continue until you have examined the result or exhausted reasonable alternatives. Use recent outcomes, surfaces, dialog and changed control states to decide. ' +
+          'On recovery change one thing, scroll, dismiss, or go back; do not repeat a stalled action. Never bypass a policy block. When done or stuck, start a different objective on another branch. ' +
           'Never probe security, modify records, submit forms, or type credentials. The optional confirm-auth action only lets the harness verify an already approved test account. ' +
-          'The stop action is offered only near the end of the step budget; use it only when nothing untried remains. Reply with exactly {"action":"...","control":0}. ' +
+          'Use stop only when nothing untried remains. Reply with exactly {"action":"...","control":0,"objective":"..."}. ' +
           'For click use the visible control’s numeric id; for every other action control is 0. No prose or extra keys.',
         input: JSON.stringify(view),
         text: {
@@ -332,10 +351,11 @@ export function createPlanner({ model, signal, executable, request = ompResponse
             schema: {
               type: 'object',
               additionalProperties: false,
-              required: ['action', 'control'],
+              required: ['action', 'control', 'objective'],
               properties: {
                 action: { type: 'string', enum: ACTIONS },
                 control: { type: 'integer' },
+                objective: { type: 'string', enum: view.journey ? [...objectives, 'continue'] : objectives },
               },
             },
           },
@@ -353,8 +373,8 @@ export function createPlanner({ model, signal, executable, request = ompResponse
     )
       throw new Error('Planner did not supply a decision');
     try {
-      const choice = JSON.parse(messages[0].content[0].text) as Pick<PlannerDecision, 'action' | 'control'> | null;
-      if (!choice || typeof choice !== 'object' || Object.keys(choice).sort().join(',') !== 'action,control')
+      const choice = JSON.parse(messages[0].content[0].text) as Omit<PlannerDecision, 'goal'> | null;
+      if (!choice || typeof choice !== 'object' || Object.keys(choice).sort().join(',') !== 'action,control,objective')
         throw new Error('Invalid OMP planner decision shape');
       const { action, control } = choice;
       const expectation = action === 'click' && view.controls.find(({ id }) => id === control)?.expectation;
@@ -365,7 +385,7 @@ export function createPlanner({ model, signal, executable, request = ompResponse
           : inspected.includes(expectation)
             ? 'inspect'
             : GOALS_FOR_ACTION[action]?.[0];
-      return validateDecision({ action, control, goal }, view);
+      return validateDecision({ ...choice, goal }, view);
     } catch {
       throw Object.assign(new Error('OMP decision rejected'), { code: 'INVALID_OMP_DECISION' });
     }

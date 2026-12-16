@@ -81,6 +81,7 @@ const choose = (view: { controls: { intent: string; id?: number }[] }, intent: s
   action: 'click',
   control: view.controls.find((candidate) => candidate.intent === intent)!.id!,
   goal: 'navigate',
+  objective: 'follow-detail',
 });
 
 // Level-1 eval: every human-labeled observation in evals/web-explore-oracle.json must get its label back,
@@ -177,8 +178,10 @@ function fixture({ fixedOnReplay = false, mutation = false, startup = ZERO } = {
   async function planner(view: PlannerView): Promise<PlannerDecision> {
     assert.doesNotMatch(JSON.stringify(view), /private-fixture-identity|localhost|https?:/);
     decisions.push(view);
-    if (view.actions.includes('confirm-auth')) return { action: 'confirm-auth', control: 0, goal: 'navigate' };
-    return choose(view, view.controls[0].intent);
+    if (view.actions.includes('confirm-auth'))
+      return { action: 'confirm-auth', control: 0, goal: 'navigate', objective: 'continue' };
+    const choice = choose(view, view.controls[0].intent);
+    return view.journey ? { ...choice, objective: 'continue' } : choice;
   }
   return {
     opened,
@@ -898,6 +901,73 @@ test('earlier runs steer the planner toward untried controls and the least-used 
   }
 });
 
+test('autonomous exploration leaves an unsettled branch and resumes without replaying its action', async () => {
+  let sessions = 0;
+  const result = await explore({
+    steps: 2,
+    openSession: async () => {
+      sessions++;
+      let attempted = false;
+      return {
+        counters: () => ZERO,
+        observe: async () => {
+          if (attempted && sessions === 1)
+            throw new Error('Timed out after 10000ms waiting for settled exploration UI');
+          return observation('/', { controls: [control('more'), { ...control('menu'), index: 1 }] });
+        },
+        perform: async () => {
+          attempted = true;
+          return true;
+        },
+        goto: async () => assert.fail('must start in a clean session'),
+        close: async () => {},
+      };
+    },
+    planner: (view) => choose(view, view.controls[0].intent),
+  });
+  assert.equal(sessions, 2);
+  assert.deepEqual(
+    result.trace.map((row) => [row.intent, row.outcome]),
+    [
+      ['more', 'unsettled'],
+      ['menu', 'unchanged'],
+    ],
+  );
+  assert.deepEqual(result.candidates, []);
+});
+
+test('a stalled branch keeps the objective but offers another control; a new entry starts fresh', async () => {
+  const views: PlannerView[] = [];
+  let pathname = '/clubs';
+  const result = await explore({
+    entries: ['/clubs', '/articles'],
+    stepsPerEntry: 2,
+    openSession: async () => ({
+      counters: () => ZERO,
+      observe: async () => observation(pathname, { controls: [control('more'), { ...control('filters'), index: 1 }] }),
+      perform: async () => true,
+      goto: async (entry) => {
+        pathname = entry;
+      },
+      close: async () => {},
+    }),
+    planner: (view) => {
+      views.push(view);
+      return { ...choose(view, view.controls[0].intent), objective: view.journey ? 'continue' : 'compare-options' };
+    },
+  });
+  assert.deepEqual(
+    result.trace.map((row) => row.intent),
+    ['more', 'filters', 'more', 'filters'],
+  );
+  assert.deepEqual(views[1].journey, { start: 1, origin: '/clubs', intent: 'more', objective: 'compare-options' });
+  assert.equal(views[1].recovery, true);
+  assert.equal(views[2].journey, undefined);
+  assert.equal(views[2].recovery, false);
+  assert.deepEqual(views[2].recent, []);
+  assert.equal(result.status, 'no-candidates');
+});
+
 test('planner cannot invent a selector, unavailable target, or text entry action', async () => {
   for (const decision of [
     { action: 'click', control: 1, goal: 'navigate', selector: '#fake' },
@@ -907,7 +977,7 @@ test('planner cannot invent a selector, unavailable target, or text entry action
   ]) {
     const input = fixture();
     await assert.rejects(
-      explore({ ...input, planner: async () => decision as PlannerDecision }),
+      explore({ ...input, planner: async () => ({ ...decision, objective: 'follow-detail' }) as PlannerDecision }),
       /Invalid planner decision/,
     );
     assert.deepEqual(input.opened, [[]]);
@@ -924,11 +994,13 @@ test('OMP receives an explicit model and only a bounded structured decision requ
     request: async (body, { signal }) => {
       assert.equal(signal.aborted, false);
       requests.push(body);
-      const { action, control } = await input.planner(JSON.parse(body.input));
+      const { action, control, objective } = await input.planner(JSON.parse(body.input));
       return {
         model,
         status: 'completed',
-        output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify({ action, control }) }] }],
+        output: [
+          { type: 'message', content: [{ type: 'output_text', text: JSON.stringify({ action, control, objective }) }] },
+        ],
       };
     },
   });
@@ -1124,9 +1196,43 @@ test('a trusted UI click can release only its one approved bodyless fixture writ
 });
 
 const chrome = process.env.WEB_EXPLORE_TEST_CHROME;
+test('mobile clicks reach the intended link in a zoomed viewport', { skip: !chrome, timeout: 30_000 }, async (t) => {
+  const web = createServer((_request, response) => {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    response.end(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=2">
+      <style>a { position:absolute; width:60px; height:30px }</style>
+      <a href="/info" style="left:90px;top:600px">정보</a>
+      <a href="/events" style="left:90px;top:400px">이벤트</a>
+      <script>onload = () => document.querySelector('a').scrollIntoView({block:'center'})</script>`);
+  });
+  web.listen(0, '127.0.0.1');
+  await once(web, 'listening');
+  t.after(() => {
+    web.close();
+    web.closeAllConnections();
+  });
+  const origin = `http://127.0.0.1:${(web.address() as AddressInfo).port}`;
+  const session = await openBrowserSession({
+    origin,
+    viewport: 'mobile',
+    binary: path.resolve(chrome ?? ''),
+    requireHydration: false,
+    signal: AbortSignal.timeout(25_000),
+  });
+  try {
+    const state = await session.observe();
+    const info = state.controls.find((item) => item.href === `${origin}/info`);
+    assert.ok(info);
+    await session.perform('click', info, state);
+    assert.equal((await session.observe()).href, `${origin}/info`);
+  } finally {
+    await session.close();
+  }
+});
+
 test(
   'actual isolated Chrome explores and replays a synthetic site without a provider',
-  { skip: !chrome, timeout: 65_000 },
+  { skip: !chrome, timeout: 180_000 },
   async (t) => {
     let mode = 'normal';
     const received: [string | undefined, string | undefined][] = [];
@@ -1171,7 +1277,8 @@ test(
     await once(web, 'listening');
     t.after(() => new Promise((resolve) => web.close(resolve)));
     const origin = `http://127.0.0.1:${(web.address() as AddressInfo).port}`;
-    const signal = AbortSignal.timeout(60_000);
+    // Discovery and independent replay each start a fresh Chrome profile.
+    const signal = AbortSignal.timeout(170_000);
     // The test is skipped without WEB_EXPLORE_TEST_CHROME.
     const binary = path.resolve(chrome ?? '');
     const openSession = () => openBrowserSession({ origin, requireHydration: false, binary, signal });

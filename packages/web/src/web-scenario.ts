@@ -511,7 +511,8 @@ export function createPage(
         const x = rect.left + rect.width / 2;
         const y = rect.top + rect.height / 2;
         const hit = document.elementFromPoint(x, y);
-        return hit && (hit === element || element.contains(hit)) ? { x, y } : null;
+        if (!hit || !element.contains(hit)) return null;
+        return { x: x - visualViewport.offsetLeft, y: y - visualViewport.offsetTop };
       })()`),
       clickTimeoutMs,
       signal,

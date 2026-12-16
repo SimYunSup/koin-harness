@@ -283,21 +283,24 @@ function inspectDom({ origin, labels, selector, maxControls, requireHydration, t
   if (location.origin !== origin || !document.body) return null;
   const known = new Map<string | undefined, string>(labels);
   const width = document.documentElement.clientWidth;
-  const height = visualViewport!.height;
+  const viewport = visualViewport!;
   const locator = document.scrollingElement!;
   const controls = [];
   const found = document.querySelectorAll<ControlElement>(selector);
   const visiblePoint = (node: Element) => {
     const r = node.getBoundingClientRect();
-    const left = Math.max(0, r.left),
-      right = Math.min(width, r.right);
-    const top = Math.max(0, r.top),
-      bottom = Math.min(height, r.bottom);
+    const left = Math.max(viewport.offsetLeft, r.left),
+      right = Math.min(viewport.offsetLeft + viewport.width, r.right);
+    const top = Math.max(viewport.offsetTop, r.top),
+      bottom = Math.min(viewport.offsetTop + viewport.height, r.bottom);
     if (right - left < 3 || bottom - top < 3 || node.closest('[inert],[aria-hidden=true]')) return null;
     const x = (left + right) / 2,
       y = (top + bottom) / 2;
     const hit = document.elementFromPoint(x, y);
-    return hit && node.contains(hit) ? { x, y } : null;
+    if (!hit || !node.contains(hit)) return null;
+    // Hit testing uses layout coordinates. CDP clicks in the visual viewport, which may
+    // be panned after focusing a mobile input, even at scale 1.
+    return { x: x - viewport.offsetLeft, y: y - viewport.offsetTop };
   };
   let hydrated = !requireHydration || Object.keys(document).some((key) => key.startsWith('__reactContainer$'));
   const baseTarget = document.querySelector<HTMLBaseElement>('base[target]')?.target;
