@@ -204,6 +204,8 @@ async function main() {
       `import stage from './vite.config.mjs';
       export default async env => {
         const config = await stage(env);
+        // Node may otherwise bind only ::1 while Bun resolves localhost to 127.0.0.1 in Docker.
+        config.server.host = '127.0.0.1';
         config.plugins.unshift({name: 'react-dev-replay', enforce: 'pre', transform(code, id, options) {
           if (!options?.ssr && id.split('?')[0].endsWith('/src/client.tsx')) return (${instrumentClient})(code);
         }});
@@ -262,7 +264,15 @@ async function main() {
 }
 
 if (import.meta.main)
-  main().catch(() => {
+  main().catch((error) => {
+    if (
+      error instanceof Error &&
+      /^Timed out after \d+ms waiting for (?:settled exploration UI|exploration entry point|the web dev server at http:\/\/localhost:3000)$/.test(
+        error.message,
+      )
+    ) {
+      console.error(error.message);
+    }
     console.error(
       'Development replay failed. Use --result result.json --candidate N --checkout DIR with clean checkouts, matching Stage revision, installed dependencies and approved Stage credentials for authenticated runs.',
     );
