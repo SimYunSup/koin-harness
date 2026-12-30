@@ -98,6 +98,62 @@ test('recognizes prior bot screenshots by the same specific route and status, no
   assert.equal(unrelated.calls.filter((call) => call[0] === 'api' && call[1] === 'POST').length, 1);
 });
 
+test('indistinguishable Sentry reports share the oldest open issue, not a different project, type or frame', async () => {
+  const sentry = {
+    ...draft,
+    profile: 'other',
+    title: '[koin-united-prod] 브라우저 SyntaxError',
+    body: '## Sentry · koin-united-prod\n\n- 오류 분류: 브라우저 SyntaxError\n- 확인된 요청 경로: 없음\n- 확인된 앱 소스 위치: 없음',
+  };
+  const prior = (number, body) => ({
+    number,
+    html_url: `https://github.com/BCSDLab/BCSD_united/issues/${number}`,
+    user: { login: 'whatever-thinking-ai' },
+    state: 'open',
+    title: sentry.title,
+    body,
+  });
+  const fixture = setup(
+    [sentry, { status: 'published', issueUrl: url }],
+    [
+      prior(217, sentry.body),
+      prior(216, sentry.body),
+      prior(215, sentry.body.replace('prod', 'preview')),
+      prior(214, sentry.body.replace('SyntaxError', 'TypeError')),
+      prior(213, sentry.body.replace('위치: 없음', '위치: apps/web/src/page.ts:4')),
+      { ...prior(212, sentry.body), state: 'closed' },
+    ],
+  );
+  assert.equal((await fixture.executor.poll()).issueUrl, url);
+  assert.equal(
+    fixture.calls.some((c) => c[0] === 'api' && c[1] === 'POST'),
+    false,
+  );
+});
+
+test('redelivered server receipt recovers its original issue even after a close and local state loss', async () => {
+  const first = setup([draft, new Error('ack unavailable')]);
+  await assert.rejects(first.executor.poll(), /ack unavailable/);
+  const body = first.calls.find((c) => c[0] === 'api' && c[1] === 'POST')[3].body;
+  const again = setup(
+    [draft, { status: 'published', issueUrl: url }],
+    [
+      {
+        user: { login: 'whatever-thinking-ai' },
+        body,
+        number: 216,
+        state: 'closed',
+        html_url: url,
+      },
+    ],
+  );
+  assert.equal((await again.executor.poll()).issueUrl, url);
+  assert.equal(
+    again.calls.some((c) => c[0] === 'api' && c[1] === 'POST'),
+    false,
+  );
+});
+
 test('unknown publication outcome never issues a second POST', async () => {
   const fixture = setup([]);
   fixture.state.value = { version: 1, receiptId };

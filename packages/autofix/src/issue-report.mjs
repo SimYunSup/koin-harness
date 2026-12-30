@@ -31,5 +31,8 @@ export function renderIssue(draft) {
   if (draft.trace != null && found[0] !== `## Cloudflare Workers Issues · ${draft.trace.worker}`)
     throw new Error('Trace Worker does not match the issue');
   const body = draft.trace == null ? draft.body : `${draft.body.trimEnd()}\n\n${renderTrace(draft.trace)}`;
-  return { title: draft.title, body };
+  return {
+    title: draft.title,
+    body: `${body}\n\n공개 가능한 오류 분류와 위치가 같은 알림은 이 이슈에 함께 기록합니다. 같은 원인으로 확정한 것은 아닙니다.`,
+  };
 }

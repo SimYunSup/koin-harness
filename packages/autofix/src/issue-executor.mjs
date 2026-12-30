@@ -26,7 +26,8 @@ const issueUrl = (url) => {
 };
 const envelope = { version: 1, executorId: EXECUTOR_ID };
 
-function identity(body, profile) {
+// Match what a maintainer can distinguish on GitHub, not timestamps or raw provider IDs.
+function identity(body) {
   if (typeof body !== 'string') return null;
   const lines = body.split(/\r?\n/);
   const headings = lines.filter((line) =>
@@ -41,23 +42,18 @@ function identity(body, profile) {
   const category = field('- 오류 분류: ');
   if (!category) return null;
   if (heading.startsWith('## Cloudflare')) {
-    if (!['image', 'graduation'].includes(profile)) return null;
     const sample = field('- 기준 발생: ');
     const evidence =
       sample &&
-      /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d{3})? KST · (.+) · (HTTP [1-5]\d\d)$/.exec(sample.replaceAll('**', ''));
-    // A timestamp alone, a generic path, or an absent response is not an issue identity.
-    if (
-      !evidence ||
-      (profile === 'image' && (evidence[1] !== 'GET /api/image' || evidence[2] !== 'HTTP 502')) ||
-      (profile === 'graduation' && (evidence[1] !== 'POST /api/graduation/agree' || evidence[2] !== 'HTTP 500'))
-    )
-      return null;
-    return JSON.stringify([heading, category, evidence[1], evidence[2]]);
+      /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d{3})? KST · (.+) · (HTTP (?:[1-5]\d\d|상태 기록 없음))$/.exec(
+        sample.replaceAll('**', ''),
+      );
+    if (evidence) return JSON.stringify([heading, category, evidence[1], evidence[2]]);
+    return !sample && field('- 접수 시각: ') ? JSON.stringify([heading, category, null]) : null;
   }
   const route = field('- 확인된 요청 경로: ');
   const source = field('- 확인된 앱 소스 위치: ');
-  if (!route || route === '없음' || !source || source === '없음' || category === '브라우저 오류') return null;
+  if (!route || !source) return null;
   return JSON.stringify([heading, category, route, source]);
 }
 
@@ -118,9 +114,9 @@ export function createIssueExecutor({ request, api, pending }) {
     return { status: 'published', issueUrl: saved.issueUrl };
   }
   async function findExisting({ marker, draft }) {
-    const expected = draft && identity(draft.body, draft.profile);
-    if (!expected && !marker) return null;
+    const expected = draft && identity(draft.body);
     let found;
+    let oldest = Infinity;
     for (let index = 1; index <= 20; index++) {
       const issues = await api(
         'GET',
@@ -129,13 +125,17 @@ export function createIssueExecutor({ request, api, pending }) {
       if (!Array.isArray(issues) || issues.length > 100 || (index === 20 && issues.length === 100)) fail();
       for (const issue of issues) {
         if (issue?.pull_request || issue?.user?.login !== ACCOUNT || typeof issue.body !== 'string') continue;
-        const own = marker && issue.body.split('\n').includes(marker);
-        // Historical screenshot reports have a different title but the same reviewed route and HTTP status.
-        const exact = expected && issue.state === 'open' && identity(issue.body, draft.profile) === expected;
+        const own = issue.body.split(/\r?\n/).includes(marker);
+        const exact = expected && issue.state === 'open' && identity(issue.body) === expected;
         if (!own && !exact) continue;
         const url = issueUrl(issue.html_url);
-        if (issue.number !== Number(ISSUE_URL.exec(url)[1]) || (found && found !== url)) fail();
-        found = url;
+        if (issue.number !== Number(ISSUE_URL.exec(url)[1])) fail();
+        // A replay of this exact receipt wins even if its issue was closed meanwhile.
+        if (own) return url;
+        if (issue.number < oldest) {
+          found = url;
+          oldest = issue.number;
+        }
       }
       if (issues.length < 100) break;
     }
@@ -172,13 +172,13 @@ export function createIssueExecutor({ request, api, pending }) {
     // POST so an ambiguous write can only be reconciled by its marker.
     if (!saved) await pending.save({ ...intent, draft: response });
     await checkAuth();
-    const existing = await findExisting({ draft: { ...draft, profile: response.profile } });
+    const marker = markerFor(receiptId);
+    const existing = await findExisting({ marker, draft });
     if (existing) {
       const reused = { ...intent, issueUrl: existing };
       await pending.save(reused);
       return acknowledge(reused);
     }
-    const marker = markerFor(receiptId);
     await pending.save(intent);
     const created = await api('POST', `repos/${UPSTREAM}/issues`, {
       title: draft.title,
