@@ -109,6 +109,12 @@ export function createIssueExecutor({ request, api, pending, replay = reproduce 
     return { status: 'ok' };
   }
   async function acknowledge(saved) {
+    if (saved.action === 'suppress') {
+      const answer = await request({ ...envelope, action: 'suppress', receiptId: saved.receiptId });
+      if (answer?.status !== 'suppressed' || answer.receiptId !== saved.receiptId) fail();
+      await pending.clear();
+      return { status: 'suppressed' };
+    }
     const answer = await request({ ...envelope, receiptId: saved.receiptId, issueUrl: saved.issueUrl });
     if (answer?.status !== 'published' || answer.issueUrl !== saved.issueUrl) fail();
     await pending.clear();
@@ -183,6 +189,7 @@ export function createIssueExecutor({ request, api, pending, replay = reproduce 
       status: 'updated',
       issueUrl: issueUrl(updated.html_url),
       count: entries.length,
+      expected: entries.filter((e) => e.replay.status === 'expected').length,
       reproduced: entries.filter((e) => e.replay.status === 'reproduced').length,
       inconclusive: entries.filter((e) => e.replay.status === 'inconclusive').length,
     };
@@ -219,7 +226,7 @@ export function createIssueExecutor({ request, api, pending, replay = reproduce 
     return found;
   }
   async function recover(saved) {
-    if (saved.issueUrl) return acknowledge(saved);
+    if (saved.issueUrl || saved.action === 'suppress') return acknowledge(saved);
     // The intent was durably recorded before the GitHub write. If its outcome is unknown,
     // never issue another POST: recover the exact marked issue or stop for inspection.
     await checkAuth();
@@ -250,13 +257,21 @@ export function createIssueExecutor({ request, api, pending, replay = reproduce 
     if (!saved) await pending.save({ ...intent, draft: response });
     await checkAuth();
     const marker = markerFor(receiptId);
-    const existing = await findExisting({ marker, draft: response });
+    const checked = response.notFoundCandidate === true ? await replay(response) : undefined;
+    // Recover a prior POST of this receipt, but never attach a normal response to a different report.
+    const expected = checked?.status === 'expected';
+    const existing = await findExisting({ marker, draft: expected ? undefined : response });
     if (existing) {
       const reused = { ...intent, issueUrl: existing };
       await pending.save(reused);
       return acknowledge(reused);
     }
-    const draft = renderIssue(response, response.evidence ? await replay(response) : undefined);
+    if (expected) {
+      const suppressed = { ...intent, action: 'suppress' };
+      await pending.save(suppressed);
+      return acknowledge(suppressed);
+    }
+    const draft = renderIssue(response, checked ?? (response.evidence ? await replay(response) : undefined));
     const body = managedBody(draft, marker);
     await pending.save(intent);
     const created = await api('POST', `repos/${UPSTREAM}/issues`, { title: draft.title, body });

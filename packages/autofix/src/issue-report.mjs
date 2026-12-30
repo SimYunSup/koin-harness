@@ -7,7 +7,12 @@ const headings = new Set([
   '## Sentry · koin-united-prod',
   '## Sentry · koin-united-preview',
 ]);
-const labels = { reproduced: '재현됨', 'not-reproduced': '재현 안 됨', inconclusive: '확인 불가' };
+const labels = {
+  reproduced: '재현됨',
+  'not-reproduced': '재현 안 됨',
+  inconclusive: '확인 불가',
+  expected: '정상 동작',
+};
 const hash = (text) => createHash('sha256').update(text).digest('hex');
 const cell = (value) =>
   String(value)
@@ -96,7 +101,7 @@ export function renderGroup(entries) {
   const lines = [heading, '', `### 경로별 재현 결과 · ${kst(Date.now())} KST`, ''];
   const signatures = new Set();
   const paths = new Set();
-  const counts = { reproduced: 0, 'not-reproduced': 0, inconclusive: 0 };
+  const counts = { reproduced: 0, 'not-reproduced': 0, inconclusive: 0, expected: 0 };
   const rows = [];
   const commonFrame = first.evidence.frames[0];
   const singleFrame = commonFrame && entries.every(({ draft }) => draft.evidence.frames[0] === commonFrame);
@@ -114,7 +119,8 @@ export function renderGroup(entries) {
     );
   }
   lines.push(
-    `접수 ${entries.length}건 · 재현 ${counts.reproduced}건 · 미재현 ${counts['not-reproduced']}건 · 확인 불가 ${counts.inconclusive}건`,
+    `접수 ${entries.length}건 · 재현 ${counts.reproduced}건 · 미재현 ${counts['not-reproduced']}건 · 확인 불가 ${counts.inconclusive}건` +
+      (counts.expected ? ` · 정상 동작 ${counts.expected}건` : ''),
     '',
   );
   if (singleFrame) lines.push(`공통 소스 위치: \`${commonFrame}\``, '');
@@ -132,9 +138,10 @@ export function renderGroup(entries) {
       draft.evidence.status === 404 &&
       draft.evidence.message.includes('존재하지 않는 상점'),
   );
+  const lead = entries.find(({ replay }) => replay.status !== 'expected')?.draft ?? first;
   const title = shopGroup
     ? `[koin-web] GET /store/:id · HTTP 404 · 존재하지 않는 상점입니다 (${paths.size}개 경로)`
-    : `${first.title.slice(0, 130)} 외 ${entries.length - 1}건`;
+    : `${lead.title.slice(0, 130)} 외 ${entries.length - 1}건`;
   return { title, body };
 }
 

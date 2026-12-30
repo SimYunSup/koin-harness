@@ -6,7 +6,7 @@ const outcome = (status, summary) => ({ status, summary });
 const unavailable = (summary) => outcome('inconclusive', summary);
 
 /** Only known public, anonymous product URLs. No provider-supplied host, query, headers or request body. */
-async function checkDetail(evidence, match, read) {
+async function checkDetail(evidence, match, read, notFoundCandidate = false) {
   const [, kind, id] = match;
   const api = kind === 'store' ? `/api/shops/${id}` : `/api/v2/articles/${id}`;
   const get = (path, accept) =>
@@ -54,21 +54,20 @@ async function checkDetail(evidence, match, read) {
   const message = evidence.message;
   if (typeof raw !== 'string' || !message) return unavailable(`${summary}. 상태 일치, 메시지 대조 불가.`);
   // Compare locally. Do not republish response data, which may contain a signed static asset URL.
-  const sameMessage =
-    raw.length >= 6 && (message.includes(raw) || raw === message.replace(/^(?:Error|KoinError):\s*/, ''));
+  const sameMessage = raw.length >= 6 && raw === message.split(' · at ', 1)[0].replace(/^(?:Error|KoinError):\s*/, '');
   const articleFailure =
     kind === 'articles' &&
     /URL로 부터 데이터를 불러오던 중 문제가 발생했습니다/.test(raw) &&
     /URL로 부터 데이터를 불러오던 중 문제가 발생했습니다/.test(message);
   if (!sameMessage && !articleFailure)
     return unavailable(`${summary}. 상태는 같지만 동일 오류 메시지는 확인되지 않았습니다.`);
-  const note =
-    kind === 'store' && page.status === 404 && raw === `존재하지 않는 상점입니다. shopId: ${id}`
-      ? ' 없는 상점을 notFound로 처리하는 경로입니다. 404 자체만으로 화면 결함이라고 볼 수 없습니다.'
-      : '';
+  const missingMessage =
+    kind === 'store' ? `존재하지 않는 상점입니다. shopId: ${id}` : `게시글이 존재하지 않습니다. articleId: ${id}`;
+  if (notFoundCandidate && page.status === 404 && raw === missingMessage && message === raw)
+    return outcome('expected', `${summary}. API 오류 원문 일치. 존재하지 않는 항목의 정상적인 404 응답입니다.`);
   return outcome(
     'reproduced',
-    `${summary}. ${sameMessage ? 'API 오류 원문 일치' : 'URL 조회 실패 문구 일치(주소 제외)'}.${note}`,
+    `${summary}. ${sameMessage ? 'API 오류 원문 일치' : 'URL 조회 실패 문구 일치(주소 제외)'}.`,
   );
 }
 
@@ -123,7 +122,7 @@ export async function reproduce(draft, { read = fetch, browser = stageBrowser } 
       evidence.status >= 400 &&
       evidence.status < 600
     )
-      return await checkDetail(evidence, detail, read);
+      return await checkDetail(evidence, detail, read, draft.notFoundCandidate === true);
     return await browser(evidence);
   } catch {
     return unavailable('재현 요청을 끝내지 못했습니다. 확인되지 않은 결과를 정상 응답으로 처리하지 않습니다.');

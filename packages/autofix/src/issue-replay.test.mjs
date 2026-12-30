@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createIssueExecutor } from './issue-executor.mjs';
 import { reproduce } from './issue-replay.mjs';
-import { issueSignature, managedIssue, renderIssue } from './issue-report.mjs';
+import { issueSignature, managedIssue, renderGroup, renderIssue } from './issue-report.mjs';
 
 const group = '## Cloudflare Workers Issues · koin-web';
 const marker = 'a'.repeat(64);
@@ -14,6 +14,7 @@ const shop = (id) => {
     body: `${group}\n\n- 오류 분류: Worker 오류\n- 기준 발생: 2026-12-29 01:00:00 KST · GET /store/${id} · HTTP 404\n\n원본 오류 메시지:\n\x60\x60\x60text\n${message}\n\x60\x60\x60`,
     profile: 'other',
     cached: false,
+    notFoundCandidate: true,
     evidence: {
       path: `/store/${id}`,
       method: 'GET',
@@ -107,9 +108,12 @@ test('only the correct public page and API with matching original error can esta
       },
     });
   assert.equal((await simulate(404, '전혀 다른 오류')).status, 'inconclusive');
-  assert.equal((await simulate(404, draft.evidence.message)).status, 'reproduced');
+  assert.equal((await simulate(404, '존재하지 않는 상점입니다. shopId: 16')).status, 'inconclusive');
+  const missing = await simulate(404, draft.evidence.message);
+  assert.equal(missing.status, 'expected');
+  assert.match(renderIssue(draft, missing).body, /정상 동작/);
   assert.equal((await simulate(200, '정상')).status, 'not-reproduced');
-  assert.equal(calls.length, 6);
+  assert.equal(calls.length, 8);
   for (const e of [{ path: null }, { method: 'POST' }]) {
     const check = await reproduce(
       { ...draft, evidence: { ...draft.evidence, ...e } },
@@ -119,17 +123,54 @@ test('only the correct public page and API with matching original error can esta
   }
 });
 
+test('article notFound needs a matching ID, message, two 404s and an eligible original occurrence', async () => {
+  const article = shop(42);
+  const message = '게시글이 존재하지 않습니다. articleId: 42';
+  article.evidence = { ...article.evidence, path: '/articles/42', message };
+  const replay = (draft, pageStatus = 404, status = 404, raw = message) =>
+    reproduce(draft, {
+      read: async (url) =>
+        url.endsWith('/api/v2/articles/42')
+          ? Response.json({ message: raw }, { status })
+          : new Response('page', { status: pageStatus, headers: { 'content-type': 'text/html' } }),
+    });
+  assert.equal((await replay(article)).status, 'expected');
+  assert.equal((await replay(article, 200)).status, 'inconclusive');
+  assert.equal((await replay(article, 404, 500)).status, 'inconclusive');
+  assert.equal((await replay({ ...article, notFoundCandidate: undefined })).status, 'reproduced');
+  const mismatch = `${message}1`;
+  const other = { ...article, evidence: { ...article.evidence, message: mismatch } };
+  assert.notEqual((await replay(other, 404, 404, mismatch)).status, 'expected');
+  const failure = { ...article, evidence: { ...article.evidence, status: 500 } };
+  assert.equal((await replay(failure, 500, 500)).status, 'reproduced');
+});
+
+test('a mixed report keeps the actual defect prominent without counting normal 404s as reproduced', () => {
+  const other = shop(10);
+  other.title = '[koin-web] RangeError';
+  other.evidence = { ...other.evidence, status: 500, message: 'Invalid time value' };
+  const report = renderGroup([
+    { draft: shop(133), replay: { status: 'expected', summary: '정상 404' } },
+    { draft: other, replay: fixed },
+  ]);
+  assert.match(report.title, /RangeError/);
+  assert.match(report.body, /재현 1건 .*정상 동작 1건/);
+  assert.match(report.body, /Invalid time value/);
+});
+
 test('a suggested shop URL is not proof of the source route when the original occurrence expired', async () => {
   const missing = shop(67);
   missing.evidence.path = null;
+  const message = missing.evidence.message;
+  missing.evidence.message += ' · at APIClient.createKoinError (assets/requestContext.js)';
   const result = await reproduce(missing, {
     read: async (url) =>
       url.includes('/api/')
-        ? Response.json({ message: missing.evidence.message }, { status: 404 })
+        ? Response.json({ message }, { status: 404 })
         : new Response('', { status: 404, headers: { 'content-type': 'text/html' } }),
   });
   assert.equal(result.status, 'inconclusive');
-  assert.match(result.summary, /별도 확인.*\/store\/67.*404/);
+  assert.match(result.summary, /별도 확인.*\/store\/67.*404.*API 오류 원문 일치/);
 });
 
 test('different errors at the same location stay distinct, including absence of an HTTP method', () => {

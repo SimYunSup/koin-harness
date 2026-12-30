@@ -14,7 +14,7 @@ const draft = {
   profile: 'image',
   cached: false,
 };
-function setup(responses, existing = []) {
+function setup(responses, existing = [], replay) {
   const calls = [];
   const state = { value: null };
   const pending = {
@@ -46,7 +46,7 @@ function setup(responses, existing = []) {
       };
     return existing;
   };
-  return { executor: createIssueExecutor({ request, api, pending }), calls, state };
+  return { executor: createIssueExecutor({ request, api, pending, replay }), calls, state };
 }
 
 test('idle and duplicate do not write a GitHub issue or a pending receipt', async () => {
@@ -58,6 +58,63 @@ test('idle and duplicate do not write a GitHub issue or a pending receipt', asyn
     duplicate.calls.some((call) => call[0] === 'save' || call[0] === 'api'),
     false,
   );
+});
+
+test('confirmed normal 404s never post and retry only the exact suppression receipt after a lost reply', async () => {
+  const missing = {
+    ...draft,
+    notFoundCandidate: true,
+    evidence: {
+      path: '/store/133',
+      method: 'GET',
+      status: 404,
+      message: '존재하지 않는 상점입니다. shopId: 133',
+      frames: [],
+    },
+  };
+  const fixture = setup([missing, new Error('lost reply')], [], async () => ({
+    status: 'expected',
+    summary: '정상 404',
+  }));
+  await assert.rejects(fixture.executor.poll(), /lost reply/);
+  assert.equal(
+    fixture.calls.some((c) => c[0] === 'api' && c[1] !== 'GET'),
+    false,
+  );
+  const retry = setup([
+    { status: 'suppressed', receiptId: 'wrong' },
+    { status: 'suppressed', receiptId },
+  ]);
+  retry.state.value = fixture.state.value;
+  await assert.rejects(retry.executor.poll(), /Invalid issue delivery response/);
+  assert.equal(retry.state.value.action, 'suppress');
+  assert.deepEqual(await retry.executor.poll(), { status: 'suppressed' });
+  assert.equal(retry.state.value, null);
+  assert.equal(
+    retry.calls.some((c) => c[0] === 'api'),
+    false,
+  );
+  assert.deepEqual(retry.calls[0][1], { version: 1, executorId: 'koin-rocky-umpc', action: 'suppress', receiptId });
+});
+
+test('conflicting live evidence remains reportable even when the original error looked normal', async () => {
+  const candidate = {
+    ...draft,
+    notFoundCandidate: true,
+    evidence: {
+      path: '/store/133',
+      method: 'GET',
+      status: 404,
+      message: '존재하지 않는 상점입니다. shopId: 133',
+      frames: [],
+    },
+  };
+  const fixture = setup([candidate, { status: 'published', issueUrl: url }], [], async () => ({
+    status: 'inconclusive',
+    summary: '운영 문서 500, API 404',
+  }));
+  assert.equal((await fixture.executor.poll()).status, 'published');
+  assert.match(fixture.calls.find((c) => c[0] === 'api' && c[1] === 'POST')[3].body, /운영 문서 500/);
 });
 
 test('publication saves intent before POST and retries only acknowledgement', async () => {

@@ -86,6 +86,28 @@ class ProviderFixTest(unittest.TestCase):
         self.published.assert_not_called()
         self.assertFalse(self.state.exists())
 
+    def test_normal_single_and_grouped_responses_never_trigger_repairs_but_mixed_failures_do(self):
+        header = '## Cloudflare Workers Issues · koin-web\n\n'
+        old = ('**재현됨** — 운영 GET /store/133 → 404, GET /api/shops/133 → 404. '
+               'API 오류 원문 일치. 없는 상점을 notFound로 처리하는 경로입니다.')
+        current = '**정상 동작** — 운영 GET /articles/42 → 404, GET /api/v2/articles/42 → 404. API 오류 원문 일치.'
+        shop = f'| `GET /store/133` | 404 | `존재하지 않는 상점입니다. shopId: 133` | {old} | — |'
+        article = f'| `GET /articles/42` | 404 | `게시글이 존재하지 않습니다. articleId: 42` | {current} | — |'
+        for proof in [old, current, shop + '\n' + article]:
+            self.issue['body'] = header + proof
+            self.assertEqual(self.run_once(), 0)
+        self.generated.assert_not_called()
+        self.assertFalse(self.state.exists())
+        for proof in [old.replace('shops/133', 'shops/13'), current.replace('→ 404', '→ 500'),
+                      current.replace('/v2/articles/', '/shops/'), '| `malformed`', old.replace('재현됨', '확인 불가')]:
+            self.assertEqual(self.f['actionable_evidence'](header + proof), header + proof)
+        self.issue['body'] = header + shop + '\n| `경로 미기록` | — | `Invalid time value` | **확인 불가** | — |'
+        self.assertEqual(self.run_once(), 0)
+        text = self.generated.call_args.args[1]
+        self.assertIn('Invalid time value', text)
+        self.assertNotIn('/store/133', text)
+        self.published.assert_called_once()
+
     def test_latest_reopening_and_linked_or_preexisting_pr_block_generation(self):
         self.reopened = [{'createdAt': '2026-12-29T23:59:59Z'}]
         self.run_once()
