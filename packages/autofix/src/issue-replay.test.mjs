@@ -119,6 +119,19 @@ test('only the correct public page and API with matching original error can esta
   }
 });
 
+test('a suggested shop URL is not proof of the source route when the original occurrence expired', async () => {
+  const missing = shop(67);
+  missing.evidence.path = null;
+  const result = await reproduce(missing, {
+    read: async (url) =>
+      url.includes('/api/')
+        ? Response.json({ message: missing.evidence.message }, { status: 404 })
+        : new Response('', { status: 404, headers: { 'content-type': 'text/html' } }),
+  });
+  assert.equal(result.status, 'inconclusive');
+  assert.match(result.summary, /별도 확인.*\/store\/67.*404/);
+});
+
 test('different errors at the same location stay distinct, including absence of an HTTP method', () => {
   const current = shop(164);
   const another = { ...current, evidence: { ...current.evidence, message: '다른 에러' } };

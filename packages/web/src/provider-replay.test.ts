@@ -70,6 +70,14 @@ test('only exact anonymous public GET views can be replayed', () => {
   assert.equal(safeReplayPath('/room/123', undefined), false);
 });
 
+test('public bus views can be revisited but a private QR or chat URL cannot', () => {
+  assert.equal(safeReplayPath('/bus/route', null), true);
+  assert.equal(safeReplayPath('/bus/shuttle', 'GET'), true);
+  assert.equal(safeReplayPath('/bus/qr', 'GET'), false);
+  assert.equal(safeReplayPath('/chat', 'GET'), false);
+  assert.equal(safeReplayPath('/clubs/12', 'GET'), true);
+});
+
 test('only responses for the chosen public view can substantiate its status', () => {
   assert.equal(relevantResponsePath('/store/164', '/api/shops/164'), true);
   assert.equal(relevantResponsePath('/store/164', '/api/shops/165'), false);

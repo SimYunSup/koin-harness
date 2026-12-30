@@ -94,7 +94,21 @@ function stageBrowser(evidence) {
 
 export async function reproduce(draft, { read = fetch, browser = stageBrowser } = {}) {
   const evidence = draft.evidence;
-  if (!evidence?.path) return unavailable('요청 경로가 기록되지 않아 같은 화면을 다시 열 수 없습니다.');
+  if (!evidence?.path) {
+    // An expired occurrence sometimes leaves only a public shop ID. Verify the API,
+    // but never present the inferred detail URL as a recorded browser request.
+    const id = /^존재하지 않는 상점입니다\. shopId: ([1-9]\d{0,7})(?:$| · at )/.exec(evidence?.message ?? '')?.[1];
+    if (id && draft.body.startsWith('## Cloudflare Workers Issues · koin-web')) {
+      const path = `/store/${id}`;
+      try {
+        const checked = await checkDetail({ ...evidence, path, status: 404 }, DETAIL.exec(path), read);
+        return unavailable(`원래 요청 경로는 기록에 없습니다. 오류의 공개 상점 번호로 별도 확인: ${checked.summary}`);
+      } catch {
+        return unavailable(`원래 요청 경로가 없으며 상점 ${id}의 별도 조회도 완료하지 못했습니다.`);
+      }
+    }
+    return unavailable('요청 경로가 기록되지 않아 같은 화면을 다시 열 수 없습니다.');
+  }
   if (evidence.method && evidence.method !== 'GET')
     return unavailable(`${evidence.method} 요청은 재전송하지 않았습니다. 쓰기 요청은 별도 격리 재현이 필요합니다.`);
   if (draft.body.startsWith('## Cloudflare Workers Issues · koin-api'))

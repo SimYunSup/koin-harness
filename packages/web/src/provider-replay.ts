@@ -33,8 +33,13 @@ export interface ReplayResult {
 export function safeReplayPath(path: unknown, method: unknown): path is string {
   if (method !== null && method !== 'GET') return false;
   if (typeof path !== 'string' || path.length > 80 || !/^\/[a-z0-9/-]*$/.test(path)) return false;
-  if (['/', '/store', '/room', '/articles', '/timetable', '/auth', '/cafeteria'].includes(path)) return true;
-  return /^\/(?:store\/[1-9]\d{0,8}(?:\/(?:info|reviews|events))?|articles\/[1-9]\d{0,8}|room\/[1-9]\d{0,8})$/.test(
+  if (
+    ['/', '/store', '/room', '/articles', '/timetable', '/auth', '/cafeteria', '/bus/route', '/bus/shuttle'].includes(
+      path,
+    )
+  )
+    return true;
+  return /^\/(?:store\/[1-9]\d{0,8}(?:\/(?:info|reviews|events))?|articles\/[1-9]\d{0,8}|room\/[1-9]\d{0,8}|clubs\/[1-9]\d{0,8})$/.test(
     path,
   );
 }
@@ -89,7 +94,8 @@ function comparableMessage(message: string): string {
   return message
     .trim()
     .replace(/\s+/g, ' ')
-    .replace(/^(?:Error|AxiosError): /, '');
+    .replace(/https?:\/\/[^\s<>"'`]+/gi, '[주소]')
+    .replace(/^(?:Error|AxiosError|TypeError|SyntaxError|RangeError|ReferenceError): /, '');
 }
 
 export function classifyReplay(evidence: ReplayEvidence, observation: ReplayObservation): ReplayResult {
@@ -182,12 +188,26 @@ export async function replayStage(evidence: ReplayEvidence): Promise<ReplayResul
       observation.notFound = state.notFound;
     }
     const counters = session.counters();
-    observation.blocked = counters.mutation > 0 || counters.navigation > 0;
+    const requests = session.requestLog();
+    // Isolated Chrome also counts background worker targets it blocks. They are
+    // not top-frame redirects; use the final path and recorded navigation events.
+    observation.blocked =
+      counters.mutation > 0 || requests.some(({ request }) => /^(?:navigation |window-open )/.test(request));
     observation.messages = session
       .errorReports()
       .map((report: ErrorReport) => report.message)
       .filter((m): m is string => typeof m === 'string');
     const result = classifyReplay(evidence, observation);
+    if (path.startsWith('/room') && requests.some(({ request }) => request.includes('external:oapi.map.naver.com')))
+      return {
+        status: 'inconclusive',
+        summary: `Stage ${path}: 문서 HTTP ${observation.documentStatus ?? '미확인'}. 격리 브라우저가 네이버 지도 SDK를 차단해 지도 초기화·해제 동작은 확인할 수 없습니다.`,
+      };
+    if (result.status === 'not-reproduced' && /appInterface|webkit\.messageHandlers/.test(evidence.message))
+      return {
+        status: 'inconclusive',
+        summary: `Stage ${path}: 일반 모바일 Chromium에서는 같은 예외가 없었습니다. 앱 웹뷰의 네이티브 브리지가 필요합니다.`,
+      };
     if ((!state || !observation.documentStatus) && result.status === 'not-reproduced')
       return { status: 'inconclusive', summary: `Stage ${path}: 화면 안정화 또는 문서 응답을 확인할 수 없습니다.` };
     return result;
