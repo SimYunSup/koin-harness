@@ -1,6 +1,14 @@
-# 오류 알림 → 독립 검증 → 직접 PR 또는 내부 종료
+# 오류 알림 → GitHub 이슈 → 14일 후 검증된 수정 PR
 
-`BCSD_united/apps/error-automation` Worker가 인증한 Sentry/Cloudflare 알림을 SQLite DO에 기록하고, 고정 Rocky/UMPC 전용 실행기가 **아웃바운드 HTTPS polling**으로 작업을 받는다. Worker는 오류 수정 `claude-sonnet-5-5`, PR 검토 `claude-opus-5-5`를 고정한다. 오류 수정 PR은 자동 merge하지 않지만, 독립 검증을 마친 저영향 PR 리뷰는 엄격한 조건에서 develop에 자동 squash merge할 수 있다. develop→main 승격과 배포는 수동이다. 운영 배포·비밀 등록·실제 모델/PR 호출은 별도 운영 승인이 필요하다.
+`BCSD_united/apps/error-automation` Worker가 인증한 Cloudflare Issues·Sentry 알림은 `whatever-thinking-ai`가 **먼저 GitHub 이슈로만 등록**한다. 매분 한 건씩 원본 상태를 확인한다. 이미 해결·무시된 오류와 저위험 스캔은 제외한다. 공개 보고에는 원본 로그나 사용자 정보를 넣지 않는다. 게시 응답이 유실되면 같은 이슈의 영수증을 복구하며 새 이슈를 반복해서 만들지 않는다.
+
+수정 실행기는 매시간 게시 원장에 있는 미할당 봇 이슈를 조회한다. GitHub 등록 또는 마지막 재오픈 후 **14일(336시간)** 동안 열린 경우만 수정한다. 진행 중·병합된 연결 PR, 기존 수정 브랜치의 PR, 같은 이슈·기준 커밋의 반복 시도는 제외한다. 현재 `develop`에서 새 회귀 검사가 수정 전 실패하고 수정 후 통과해야 한다. 독립 검증 후 이슈 상태와 기준 커밋을 다시 확인하고 `fix/provider-issue-<번호>`에서 `Fixes #<번호>`가 있는 일반 PR을 연다. 자동 병합은 하지 않는다. Stage 탐색의 별도 7일 기준은 유지한다.
+
+기존 Rocky Desktop에서 `packages/autofix/ops/install-issues.sh`로 이슈 등록·수정 실행기를 함께 설치한다. `~/.local/share/koin-issue-executor/issue.token`은 전용 `ISSUE_EXECUTOR_TOKEN`의 비공개 파일이며 모델이나 검증기와 공유하지 않는다. `run-issues --status`로 인증, `run-issues --list`로 게시된 이슈만 확인한다. `~/.local/share/koin-stage-qa/fix-findings --check-provider-issues`는 GitHub를 변경하거나 모델을 호출하지 않고 수정 대상을 출력한다.
+
+## 별도 직접 검증 모드
+
+아래의 고정 모델·lease·직접 PR 발행은 명시적으로 `ERROR_DELIVERY=verified-fix`를 사용한 별도 실행 계약이다. 이슈 우선 운영에서는 `/executor/claim`이 제공자 알림을 가져가지 않는다. Slack 요청과 PR 리뷰는 기존 계약을 유지한다.
 
 ## 지원 범위와 현재 제한
 

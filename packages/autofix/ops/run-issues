@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+umask 077
+home=${HOME:?HOME is required}
+root="$home/.local/share/koin-issue-executor"
+cd "$root"
+export PATH="$home/.local/bin:/usr/bin:/bin"
+export GH_CONFIG_DIR="$home/.local/share/koin-stage-qa/github"
+case $#:$* in
+  0:) exec /usr/bin/flock -n -x ./run.lock "$home/.local/share/koin-stage-qa/bun" ./issue-executor.mjs ;;
+  1:--list|1:--status) exec "$home/.local/share/koin-stage-qa/bun" ./issue-executor.mjs "$1" ;;
+  *) echo 'Invalid issue runner invocation' >&2; exit 2 ;;
+esac

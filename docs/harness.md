@@ -283,7 +283,7 @@ node "$HARNESS/packages/workflow/src/visual-diff.mjs" --baseline "$WORK/baseline
 
 ## 자동화 경계
 
-- [오류 자동 수정](https://github.com/BCSDLab/BCSD_united/blob/develop/apps/error-automation/README.md)과 [실행기](../packages/autofix/README.md)는 `BCSD_united`의 Sentry·Cloudflare → web/api만 대상으로 한다. 삐봇의 `수정요청`도 같은 큐를 쓴다. 확장은 [별도 계약](../packages/autofix/EXTENDING.md)을 따른다.
+- [오류 자동화](https://github.com/BCSDLab/BCSD_united/blob/develop/apps/error-automation/README.md)와 [실행기](../packages/autofix/README.md)는 Sentry·Cloudflare 오류를 GitHub 이슈로 등록한다. 등록 또는 재오픈 후 14일 동안 해결되지 않은 미할당 이슈에만 독립 검증을 거쳐 `develop` 대상 PR을 연다. Stage 탐색과 삐봇의 `수정요청`은 별도 정책을 따른다.
 - Android Crashlytics는 `KOIN_CRASHLYTICS_AUTOFIX`가 `production`·`develop`에 PR을 만든다.
 - 자동화 PR은 각자의 리뷰·병합 정책을 따른다. 하니스의 오류 작업은 사람이 작업 파일로 접수한 건이다.
 - 하니스는 webhook·허용 저장소·배포 권한을 넓히지 않는다. 운영·스토어 서명 자격은 코드 생성 에이전트에 주지 않는다.
