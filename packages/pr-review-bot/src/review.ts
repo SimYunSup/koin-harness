@@ -129,25 +129,60 @@ function inspectPart(patch: string) {
   return { anchors, additions, deletions };
 }
 
-// GitHub can reject a whole diff with 406 even though its per-file patches
-// are available. Never interpret a missing or truncated patch as clean.
-async function readPatch(
+async function readParts(
+  gh: ReviewIO['gh'],
   repo: string,
-  number: string,
+  endpoint: string,
+  pr: Record<string, unknown>,
   base: string,
   head: string,
-  gh: ReviewIO['gh'],
-): Promise<string> {
-  const endpoint = `repos/${repo}/pulls/${number}`;
-  try {
-    return await gh(['-H', 'Accept: application/vnd.github.diff', endpoint]);
-  } catch (error) {
-    if (!String(object(error).stderr).includes('HTTP 406')) throw error;
+  tip: string,
+) {
+  const compare = async (ref: string) => {
+    const result = object(parse(await gh([`repos/${repo}/compare/${ref}...${head}?per_page=1`])));
+    const mergeBase = object(result.merge_base_commit).sha;
+    if (typeof mergeBase !== 'string' || !sha.test(mergeBase)) throw new Error('Cannot pin the PR merge base.');
+    return { mergeBase, files: result.files };
+  };
+
+  let mergeBase: string | undefined;
+  let pages: unknown;
+  let expected = pr;
+  // GitHub's PR snapshot can retain an old base even after the target branch
+  // absorbed commits from the head. Review only the live three-dot comparison.
+  if (tip !== base) {
+    const current = await compare(tip);
+    mergeBase = current.mergeBase;
+    if (!Array.isArray(current.files)) throw new Error('Invalid comparison file list.');
+    if (current.files.length < 300) {
+      let additions = 0;
+      let deletions = 0;
+      for (const file of current.files) {
+        const counts = object(file);
+        if (typeof counts.additions !== 'number' || typeof counts.deletions !== 'number')
+          throw new Error('Incomplete comparison file counts; nothing posted.');
+        additions += counts.additions;
+        deletions += counts.deletions;
+      }
+      expected = { changed_files: current.files.length, additions, deletions };
+      pages = [current.files];
+    } else if ((await compare(base)).mergeBase !== mergeBase) {
+      // Compare caps the file list at 300. PR pagination is valid only if
+      // the merge base is unchanged, even when the two lists look alike.
+      throw new Error('Comparison may be truncated and the PR merge base moved; nothing posted.');
+    }
   }
-  const pages = parse(await gh(['--paginate', '--slurp', `${endpoint}/files?per_page=100`]));
+
+  if (!pages) {
+    try {
+      return reviewParts(await gh(['-H', 'Accept: application/vnd.github.diff', endpoint]), pr);
+    } catch (error) {
+      if (!String(object(error).stderr).includes('HTTP 406')) throw error;
+    }
+    pages = parse(await gh(['--paginate', '--slurp', `${endpoint}/files?per_page=100`]));
+  }
   if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error('Invalid PR file list.');
   const sections: string[] = [];
-  let mergeBase: string | undefined;
   const contents = (file: string, ref: string) => {
     const segments = file.split('/');
     if (segments.some((part) => !part || part === '.' || part === '..')) throw new Error('Unsafe PR file path.');
@@ -171,12 +206,7 @@ async function readPatch(
         typeof deletions === 'number' &&
         additions + deletions > 0
       ) {
-        if (!mergeBase) {
-          const comparison = object(parse(await gh([`repos/${repo}/compare/${base}...${head}?per_page=1`])));
-          const revision = object(comparison.merge_base_commit).sha;
-          if (typeof revision !== 'string' || !sha.test(revision)) throw new Error('Cannot pin the PR merge base.');
-          mergeBase = revision;
-        }
+        mergeBase ??= (await compare(tip)).mergeBase;
         const [before, after] = await Promise.all([
           status === 'added' ? '' : contents(old, mergeBase),
           status === 'removed' ? '' : contents(filename, head),
@@ -193,7 +223,7 @@ async function readPatch(
       );
     }
   }
-  return sections.join('');
+  return reviewParts(sections.join(''), expected);
 }
 
 function reviewParts(patch: string, pr: Record<string, unknown>) {
@@ -292,13 +322,6 @@ export async function review(options: ReviewOptions, io: ReviewIO): Promise<Revi
   }
   if (expectedHead !== undefined && expectedHead !== head) return;
 
-  async function assertRevision() {
-    const current = await get(endpoint);
-    if (!ready(current) || object(current.head).sha !== head || object(current.base).sha !== base) {
-      throw new Error('PR changed during review; run again on the new revision.');
-    }
-  }
-
   async function publishedModel(): Promise<string | undefined> {
     const pages = parse(await io.gh(['--paginate', '--slurp', `${endpoint}/reviews?per_page=100`]));
     if (!Array.isArray(pages)) throw new Error('Invalid GitHub review list.');
@@ -321,7 +344,28 @@ export async function review(options: ReviewOptions, io: ReviewIO): Promise<Revi
   const context = { repository: repo, pr: Number(number), head, family };
   const existing = await publishedModel();
   if (existing) return { ...context, model: existing, skipped: 'already_published' };
-  const parts = reviewParts(await readPatch(repo, number, base, head, io.gh), pr);
+  const target = object(pr.base).ref;
+  if (typeof target !== 'string' || !target) throw new Error('Missing PR target branch.');
+  const ref = `repos/${repo}/git/ref/heads/${target.split('/').map(encodeURIComponent).join('/')}`;
+  const readTip = async () => object((await get(ref)).object).sha;
+  const tip = await readTip();
+  if (typeof tip !== 'string' || !sha.test(tip)) throw new Error('Cannot verify the PR target revision.');
+
+  async function assertRevision() {
+    const [current, currentTip] = await Promise.all([get(endpoint), readTip()]);
+    const currentBase = object(current.base);
+    if (
+      !ready(current) ||
+      object(current.head).sha !== head ||
+      currentBase.sha !== base ||
+      currentBase.ref !== target ||
+      currentTip !== tip
+    ) {
+      throw new Error('PR changed during review; run again on the new revision.');
+    }
+  }
+
+  const parts = await readParts(io.gh, repo, endpoint, pr, base, head, tip);
   await assertRevision();
   const model = await resolveModel(family, io.omp);
 

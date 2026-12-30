@@ -10,6 +10,7 @@ const endpoint = `repos/${repo}/pulls/42`;
 const head = 'a'.repeat(40);
 const base = 'b'.repeat(40);
 const changed = 'c'.repeat(40);
+const targetRef = `repos/${repo}/git/ref/heads/release/v1`;
 const url = `https://github.com/${repo}/pull/42#pullrequestreview-1`;
 const patch = `diff --git a/demo.ts b/demo.ts
 --- a/demo.ts
@@ -67,6 +68,7 @@ function fixture({
     async gh(args) {
       if (args[0] === 'user') return JSON.stringify({ id: BOT_ID, login: 'test-bot' });
       if (args[0] === `repos/${repo}`) return JSON.stringify({ id: 10, full_name: canonical, visibility });
+      if (args[0] === targetRef) return JSON.stringify({ object: { sha: base } });
       if (args[0] === endpoint) {
         prReads++;
         return JSON.stringify({
@@ -75,7 +77,7 @@ function fixture({
           ...metadata,
           user: { id: BOT_ID + 1 },
           head: { sha: expectedPrHead },
-          base: { sha: prReads === changedBaseAt ? changed : base, repo: { id: 10 } },
+          base: { ref: 'release/v1', sha: prReads === changedBaseAt ? changed : base, repo: { id: 10 } },
         });
       }
       if (args[0] === '--paginate' && args[1] === '--slurp' && args[2] === `${endpoint}/reviews?per_page=100`) {
@@ -237,6 +239,63 @@ test('large PRs cover every file, validate local anchors and post only one revie
   const crossPart = fixture({ diff: large, metadata, answer: () => secondPart });
   await assert.rejects(review(options, crossPart.io), /inline anchor/);
   assert.deepEqual(crossPart.posts, []);
+});
+
+test('a stale PR snapshot cannot bring already merged files into review or publish after a live base move', async () => {
+  for (const moveBeforePost of [false, true]) {
+    const f = fixture({ diff: large, metadata, answer: () => secondPart });
+    const gh = f.io.gh;
+    let reads = 0;
+    f.io.gh = async (args) => {
+      if (args[0] === targetRef) {
+        const tip = ++reads === 3 && moveBeforePost ? 'd'.repeat(40) : changed;
+        return JSON.stringify({ object: { sha: tip } });
+      }
+      if (args[0] === `repos/${repo}/compare/${changed}...${head}?per_page=1`)
+        return JSON.stringify({
+          merge_base_commit: { sha: changed },
+          files: [
+            { filename: 'two.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -42 +42 @@\n-old\n+new' },
+          ],
+        });
+      return gh(args);
+    };
+    if (moveBeforePost) {
+      await assert.rejects(review(options, f.io), /changed during review/);
+      assert.deepEqual(f.posts, []);
+    } else {
+      await review(options, f.io);
+      assert.deepEqual(f.posts[0].comments, [
+        { path: 'two.ts', line: 42, side: 'RIGHT', body: `**[P2]** ${finding.body}` },
+      ]);
+    }
+    assert.deepEqual(f.reviewed, [
+      'diff --git a/two.ts b/two.ts\n--- a/two.ts\n+++ b/two.ts\n@@ -42 +42 @@\n-old\n+new\n',
+    ]);
+  }
+});
+
+test('a capped comparison can use the full PR diff only when both merge bases match', async () => {
+  for (const sameMergeBase of [true, false]) {
+    const f = fixture();
+    const gh = f.io.gh;
+    f.io.gh = async (args) => {
+      if (args[0] === targetRef) return JSON.stringify({ object: { sha: changed } });
+      if (args[0] === `repos/${repo}/compare/${changed}...${head}?per_page=1`)
+        return JSON.stringify({ merge_base_commit: { sha: changed }, files: Array(300).fill({}) });
+      if (args[0] === `repos/${repo}/compare/${base}...${head}?per_page=1`)
+        return JSON.stringify({ merge_base_commit: { sha: sameMergeBase ? changed : base } });
+      return gh(args);
+    };
+    if (sameMergeBase) {
+      await review(options, f.io);
+      assert.equal(f.posts[0].event, 'COMMENT');
+    } else {
+      await assert.rejects(review(options, f.io), /truncated/);
+      assert.deepEqual(f.reviewed, []);
+      assert.deepEqual(f.posts, []);
+    }
+  }
 });
 
 test('the review cap prioritizes critical findings from later parts and discloses the total', async () => {
