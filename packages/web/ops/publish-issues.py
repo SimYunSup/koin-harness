@@ -94,6 +94,18 @@ def issue_key(signature, view):
     return hashlib.sha256(f"{signature}\n{view}".encode()).hexdigest()[:16]
 
 
+def already_handled(issue):
+    return issue["state"] == "open" or issue.get("state_reason") == "not_planned"
+
+
+def issue_exclusions(issues):
+    # A dismissed finding excludes only that signature/view, not the entire page.
+    yield from open_issue_routes(issues)
+    for key, issue in issues.items():
+        if already_handled(issue):
+            yield key
+
+
 def open_issue_routes(issues):
     routes = set()
     for key, issue in issues.items():
@@ -293,7 +305,7 @@ def main(paths):
     known = existing_issues()
     for key, finding in grouped.items():
         previous = known.get(key)
-        if previous and (previous["state"] == "open" or previous.get("state_reason") == "not_planned"):
+        if previous and already_handled(previous):
             continue
         title, body = render(key, finding, previous, upload)
         issue = api(f"repos/{REPO}/issues", "POST", {"title": title, "body": body})
@@ -301,10 +313,10 @@ def main(paths):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--open-issue-routes"]:
-        for route in open_issue_routes(existing_issues()):
-            print(route)
+    if sys.argv[1:] == ["--issue-exclusions"]:
+        for exclusion in issue_exclusions(existing_issues()):
+            print(exclusion)
         raise SystemExit(0)
     if len(sys.argv) < 2:
-        raise SystemExit("usage: publish-issues.py RESULT_JSON... | --open-issue-routes")
+        raise SystemExit("usage: publish-issues.py RESULT_JSON... | --issue-exclusions")
     main(sys.argv[1:])

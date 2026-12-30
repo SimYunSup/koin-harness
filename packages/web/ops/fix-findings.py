@@ -2,7 +2,7 @@
 """publish-issues가 연 Stage 이슈마다 omp로 수정 패치를 만들고, stage-gh-pr.mjs가 독립 검증한 뒤 봇 fork에서 PR을 연다.
 
 - 재현·재실행이 일치한 제품 결함 중 봇이 등록한 지 7일이 지난 미해결 이슈만 다룬다.
-- 같은 후보(signature+view)는 하루(KST)에 한 번만 시도하고, 그 후보의 PR(브랜치)이 이미 있으면 건너뛴다.
+- 현재 Stage와 develop이 같고 그 배포에서 재현한 경우만 처리한다. 이슈·배포별 한 번, 하루(KST) 최대 한 번이다.
 - 한 번 실행에 MAX_ATTEMPTS개만 시도한다. 모델은 시간 제한(MODEL_SECONDS) 안에서만 돈다.
 - 게시 계정은 whatever-thinking-ai로 고정하고 자동 병합하지 않는다. 검증·게시 판단은 stage-gh-pr.mjs가 한다.
 """
@@ -46,7 +46,7 @@ MODEL = os.environ.get("STAGE_FIX_MODEL", "openai-codex/gpt-6.2-sol")
 MODEL_SECONDS = 1500
 PUBLISH_SECONDS = 2 * 60 * 60
 MAX_ATTEMPTS = int(os.environ.get("STAGE_FIX_MAX_ATTEMPTS", "1"))
-DOCKER_GID = os.stat("/var/run/docker.sock").st_gid
+KST = datetime.timezone(datetime.timedelta(hours=9))
 DESCRIPTIONS = {
     "horizontal-page-overflow": "페이지 너비가 뷰포트보다 넓어져 가로 스크롤이 생겼다.",
     "navigation-did-not-complete": "링크·버튼으로 화면 이동을 시작했지만 이동이 끝나지 않았다.",
@@ -122,7 +122,7 @@ def has_pull(key):
     return gh_api(f"repos/{REPO}/pulls?state=all&base=develop&head={head}")
 
 
-def findings(paths, keys):
+def findings(paths, keys, app_sha):
     seen = {}
     for raw in paths:
         file = Path(raw)
@@ -130,7 +130,8 @@ def findings(paths, keys):
             log(f"{file} 없음")
             continue
         report = json.loads(file.read_text())
-        if report.get("target") != TARGET or report.get("environment") != "stage":
+        if (report.get("target") != TARGET or report.get("environment") != "stage" or
+                report.get("appSha") != app_sha or report.get("status") != "reproduced"):
             continue
         for index, cand in enumerate(report.get("candidates") or []):
             sig, view = cand.get("signature"), cand.get("view")
@@ -233,7 +234,8 @@ def publish(work, report_file, index, issue):
         *bind(PUBLISHER, readonly=True), *bind(MIRROR), *bind(tmp), *bind(GH_CONFIG),
         *bind(GH_BIN, "/usr/local/bin/gh", readonly=True),
         *bind(report_file, "/input/report.json", readonly=True), *bind(work / "out", "/input/out", readonly=True),
-        "--mount", "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock", "--group-add", str(DOCKER_GID),
+        "--mount", "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock",
+        "--group-add", str(os.stat("/var/run/docker.sock").st_gid),
         "--read-only", "--tmpfs", "/tmp", "--memory", "2048m", "--env", "HOME=/tmp", "--env", f"TMPDIR={tmp}",
         "--env", f"RUNNER_TEMP={tmp}", "--env", f"STAGE_QA_GH_CONFIG={GH_CONFIG}",
         "--env", "STAGE_QA_GH_BIN=/usr/local/bin/gh", IMAGE,
@@ -250,33 +252,67 @@ def publish(work, report_file, index, issue):
     return json.loads(out.strip().splitlines()[-1])
 
 
-def main(paths):
+def pending_issues(issues, state, app_sha, today):
+    pending = {}
+    for key, issue in issues.items():
+        previous = state.get(key, {})
+        if previous.get("issue") == issue["number"] and (
+                previous["date"] == today or app_sha in previous.get("attemptedShas", [])):
+            continue
+        pending[key] = issue
+    return pending
+
+
+def save_state(state):
+    temporary = STATE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state, indent=2))
+    temporary.chmod(0o600)
+    temporary.replace(STATE)
+
+
+def main(current, paths, now):
     os.umask(0o077)
+    latest = json.loads(current.read_text())
+    app_sha = latest.get("appSha")
+    if (latest.get("target") != TARGET or latest.get("environment") != "stage" or
+            not isinstance(app_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", app_sha)):
+        log("현재 Stage 배포 커밋을 확인할 수 없어 수정하지 않음")
+        return 0
     login = gh_api("user")["login"]
     if login != ACCOUNT:
         raise SystemExit(f"gh 계정이 {ACCOUNT}가 아니라 {login}이다")
-    now = datetime.datetime.now(datetime.timezone.utc)
-    today = now.astimezone(datetime.timezone(datetime.timedelta(hours=9))).date().isoformat()
+    today = now.astimezone(KST).date().isoformat()
     state = json.loads(STATE.read_text()) if STATE.is_file() else {}
     issues = open_issues(now)
     if not issues:
         log("등록 후 7일이 지난 미할당 봇 이슈 없음")
         return 0
-    candidates = findings(paths, issues.keys())
+    eligible = pending_issues(issues, state, app_sha, today)
+    if not eligible:
+        return 0
+    candidates = findings(paths, eligible.keys(), app_sha)
     if not candidates:
-        log("7일이 지난 이슈에 해당하는 제품 결함 재현 기록 없음")
+        log(f"현재 배포({app_sha[:7]})에서 재현된 수정 대상 없음")
+        return 0
+    if gh_api(f"repos/{REPO}/git/ref/heads/develop")["object"]["sha"] != app_sha:
+        log("Stage와 develop 커밋이 달라 수정하지 않음")
         return 0
     attempts = 0
     failed = 0
-    for key, issue in issues.items():
+    for key, issue in eligible.items():
         item = candidates.get(key)
         if not item:
             continue
+        previous = state.get(key, {})
+        if previous.get("issue") != issue["number"]:
+            previous = {}
+        if previous and "attemptedShas" not in previous:
+            # Legacy receipts have no revision. Do not retry evidence they already covered.
+            captured = datetime.datetime.fromisoformat(item["report"]["startedAt"]).astimezone(KST).date()
+            if captured <= datetime.date.fromisoformat(previous["date"]):
+                continue
         cand = item["candidate"]
         label = f"{cand['signature']} {cand['view']}"
-        if state.get(key, {}).get("date") == today:
-            log(f"{label} → 오늘 이미 시도함 ({state[key].get('result')}), 건너뜀")
-            continue
         pulls = has_pull(key)
         if pulls:
             log(f"{label} → PR {pulls[0]['html_url']} 있음, 건너뜀")
@@ -287,27 +323,39 @@ def main(paths):
         if has_linked_fix(issue["number"]):
             log(f"{label} → 연결된 활성 또는 머지된 PR 있음, 건너뜀")
             continue
+        # A missing runtime or failed checkout is not an attempted repair.
+        subprocess.run(["/usr/bin/docker", "image", "inspect", "--format", "{{.Id}}",
+                        IMAGE, "koin-error-verifier:latest"], stdout=subprocess.DEVNULL, check=True, timeout=30)
         attempts += 1
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dt%H%M%S")
         work = WORK / f"{key}-{stamp}"
         (work / "out").mkdir(mode=0o700, parents=True)
-        state[key] = {"date": today, "issue": issue["number"], "result": "started", "work": str(work)}
-        STATE.write_text(json.dumps(state, indent=2))
-        STATE.chmod(0o600)
-        log(f"{label} → #{issue['number']} 수정 시도 ({work.name})")
+        receipt = None
         try:
             base_sha = prepare(work)
+            if base_sha != app_sha:
+                log("체크아웃 중 develop 커밋이 변경되어 수정하지 않음")
+                break
+            receipt = {"date": today, "issue": issue["number"], "appSha": app_sha,
+                       "attemptedShas": [*previous.get("attemptedShas", []), app_sha],
+                       "runId": item["report"]["runId"], "result": "started", "work": str(work)}
+            state[key] = receipt
+            save_state(state)
+            log(f"{label} → #{issue['number']} 수정 시도 ({work.name})")
             generate(work, prompt(cand, issue, item["report"]))
             log(f"{label} → 수집 {collect(work, base_sha)}")
             result = publish(work, item["file"], item["index"], issue["number"])
-            state[key]["result"] = f"{result.get('status')} {result.get('url', '')}".strip()
-            log(f"{label} → {state[key]['result']}")
+            receipt["result"] = f"{result.get('status')} {result.get('url', '')}".strip()
+            log(f"{label} → {receipt['result']}")
         except (RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
             failed += 1
-            state[key]["result"] = f"refused: {str(error)[:400]}"
-            log(f"{label} → {state[key]['result']}")
+            reason = f"refused: {str(error)[:400]}"
+            if receipt:
+                receipt["result"] = reason
+            log(f"{label} → {reason}")
         finally:
-            STATE.write_text(json.dumps(state, indent=2))
+            if receipt:
+                save_state(state)
             # 모델이 받은 의존성·임시 검증 디렉터리는 크다. 기록(log)과 패치만 남긴다.
             for name in ("repo", "tmp", "cache"):
                 shutil.rmtree(work / name, ignore_errors=True)
@@ -315,5 +363,7 @@ def main(paths):
 
 
 if __name__ == "__main__":
-    paths = sys.argv[1:] or sorted((BASE / "reports").glob("*/result.json"), reverse=True)
-    sys.exit(main(paths))
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: fix-findings.py CURRENT_STAGE_RESULT_JSON")
+    reports = sorted((BASE / "reports").glob("*/result.json"), reverse=True)
+    sys.exit(main(Path(sys.argv[1]), reports, datetime.datetime.now(datetime.timezone.utc)))

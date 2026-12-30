@@ -2,6 +2,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BOT_ID, type Family } from './config.ts';
+import { splitPatch } from './diff.ts';
+import { fileHunks } from './file-diff.ts';
 
 export type ReviewIO = {
   repos: ReadonlySet<string>;
@@ -11,6 +13,7 @@ export type ReviewIO = {
 
 type ReviewOptions = { repo: string; number: string; family: Family; expectedHead?: string; publish: boolean };
 type Inline = { path: string; line: number; side: 'RIGHT'; body: string };
+type RankedFinding = { severity: 'P1' | 'P2' | 'P3'; comment: Inline };
 type ReviewSummary = { repository: string; pr: number; head: string; family: Family; model: string };
 type ReviewResult = ReviewSummary &
   (
@@ -75,8 +78,10 @@ async function resolveModel(family: Family, omp: ReviewIO['omp']): Promise<strin
   return `${provider}/${bestId}`;
 }
 
-function addedAnchors(patch: string): Set<string> {
+function inspectPart(patch: string) {
   const anchors = new Set<string>();
+  let additions = 0;
+  let deletions = 0;
   let path: string | undefined;
   let readingHeader = false;
   let line = 0;
@@ -91,7 +96,7 @@ function addedAnchors(patch: string): Set<string> {
       readingHeader = false;
       // Git can delimit an unquoted pathname containing spaces with a tab.
       if (row.startsWith('+++ b/')) path = row.slice(6).split('\t', 1)[0];
-    } else if (path) {
+    } else if (!readingHeader) {
       const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: |$)/.exec(row);
       if (hunk) {
         line = Number(hunk[2]);
@@ -105,20 +110,106 @@ function addedAnchors(patch: string): Set<string> {
           oldRemaining = newRemaining = 0;
         }
       } else if (newRemaining > 0 && row.startsWith('+')) {
-        anchors.add(`${path}:${line++}`);
+        if (path) anchors.add(`${path}:${line}`);
+        additions++;
+        line++;
         newRemaining--;
       } else if (newRemaining > 0 && oldRemaining > 0 && row.startsWith(' ')) {
         line++;
         newRemaining--;
         oldRemaining--;
       } else if (oldRemaining > 0 && row.startsWith('-')) {
+        deletions++;
         oldRemaining--;
       } else if (row !== '\\ No newline at end of file') {
         oldRemaining = newRemaining = 0;
       }
     }
   }
-  return anchors;
+  return { anchors, additions, deletions };
+}
+
+// GitHub can reject a whole diff with 406 even though its per-file patches
+// are available. Never interpret a missing or truncated patch as clean.
+async function readPatch(
+  repo: string,
+  number: string,
+  base: string,
+  head: string,
+  gh: ReviewIO['gh'],
+): Promise<string> {
+  const endpoint = `repos/${repo}/pulls/${number}`;
+  try {
+    return await gh(['-H', 'Accept: application/vnd.github.diff', endpoint]);
+  } catch (error) {
+    if (!String(object(error).stderr).includes('HTTP 406')) throw error;
+  }
+  const pages = parse(await gh(['--paginate', '--slurp', `${endpoint}/files?per_page=100`]));
+  if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error('Invalid PR file list.');
+  const sections: string[] = [];
+  let mergeBase: string | undefined;
+  const contents = (file: string, ref: string) => {
+    const segments = file.split('/');
+    if (segments.some((part) => !part || part === '.' || part === '..')) throw new Error('Unsafe PR file path.');
+    const path = segments.map(encodeURIComponent).join('/');
+    return gh(['-H', 'Accept: application/vnd.github.raw+json', `repos/${repo}/contents/${path}?ref=${ref}`]);
+  };
+  for (const page of pages) {
+    for (const file of page) {
+      const { filename, previous_filename, status, additions, deletions } = object(file);
+      const old = previous_filename ?? filename;
+      if (typeof filename !== 'string' || typeof old !== 'string' || /[\r\n\t]/.test(filename + old))
+        throw new Error('Invalid PR file path; nothing posted.');
+      let patch = object(file).patch;
+      if (patch == null && status === 'renamed' && old !== filename && additions === 0 && deletions === 0) {
+        sections.push(`diff --git a/${old} b/${filename}\nrename from ${old}\nrename to ${filename}\n`);
+        continue;
+      }
+      if (
+        patch == null &&
+        typeof additions === 'number' &&
+        typeof deletions === 'number' &&
+        additions + deletions > 0
+      ) {
+        if (!mergeBase) {
+          const comparison = object(parse(await gh([`repos/${repo}/compare/${base}...${head}?per_page=1`])));
+          const revision = object(comparison.merge_base_commit).sha;
+          if (typeof revision !== 'string' || !sha.test(revision)) throw new Error('Cannot pin the PR merge base.');
+          mergeBase = revision;
+        }
+        const [before, after] = await Promise.all([
+          status === 'added' ? '' : contents(old, mergeBase),
+          status === 'removed' ? '' : contents(filename, head),
+        ]);
+        patch = await fileHunks(before, after);
+      }
+      if (typeof patch !== 'string' || !patch.startsWith('@@ ')) {
+        throw new Error('Missing or unsupported PR file patch; nothing posted.');
+      }
+      const before = status === 'added' ? '/dev/null' : `a/${old}`;
+      const after = status === 'removed' ? '/dev/null' : `b/${filename}`;
+      sections.push(
+        `diff --git a/${old} b/${filename}\n--- ${before}\n+++ ${after}\n${patch}${patch.endsWith('\n') ? '' : '\n'}`,
+      );
+    }
+  }
+  return sections.join('');
+}
+
+function reviewParts(patch: string, pr: Record<string, unknown>) {
+  if (!patch.trim()) throw new Error('Diff is empty; nothing posted.');
+  const parts = splitPatch(patch).map((text) => ({ text, ...inspectPart(text) }));
+  if (!parts.some((part) => part.anchors.size))
+    throw new Error('Diff has no supported added-line anchors; nothing posted.');
+  // GitHub may omit files or truncate a large diff. Repeated split headers do
+  // not count as extra files, and binary files have no changed text lines.
+  if (
+    (patch.match(/^diff --git /gm)?.length ?? 0) !== pr.changed_files ||
+    parts.reduce((n, part) => n + part.additions, 0) !== pr.additions ||
+    parts.reduce((n, part) => n + part.deletions, 0) !== pr.deletions
+  )
+    throw new Error('Incomplete pull request diff; nothing posted.');
+  return parts;
 }
 
 function reviewText(value: unknown, max: number): value is string {
@@ -149,7 +240,7 @@ function decodeReview(raw: string, model: string, anchors: ReadonlySet<string>) 
     throw invalid();
   }
   const seen = new Set<string>();
-  const inline = findings.map((finding): Inline => {
+  const ranked = findings.map((finding): RankedFinding => {
     const { path, line, severity, body } = object(finding);
     if (
       typeof path !== 'string' ||
@@ -165,9 +256,9 @@ function decodeReview(raw: string, model: string, anchors: ReadonlySet<string>) 
     if (!anchors.has(anchor) || seen.has(anchor))
       throw new Error(`Invalid or duplicate inline anchor: ${anchor}; nothing posted.`);
     seen.add(anchor);
-    return { path, line, side: 'RIGHT', body: `**[${severity}]** ${body.trim()}` };
+    return { severity, comment: { path, line, side: 'RIGHT', body: `**[${severity}]** ${body.trim()}` } };
   });
-  return { verdict, summary: summary.trim(), inline } as const;
+  return { verdict, summary: summary.trim(), ranked } as const;
 }
 
 export async function review(options: ReviewOptions, io: ReviewIO): Promise<ReviewResult | undefined> {
@@ -230,45 +321,77 @@ export async function review(options: ReviewOptions, io: ReviewIO): Promise<Revi
   const context = { repository: repo, pr: Number(number), head, family };
   const existing = await publishedModel();
   if (existing) return { ...context, model: existing, skipped: 'already_published' };
-  const patch = await io.gh(['-H', 'Accept: application/vnd.github.diff', endpoint]);
-  if (patch.length > 180_000 || !patch.trim())
-    throw new Error('Diff is empty or exceeds the single-review size limit; nothing posted.');
-  const anchors = addedAnchors(patch);
-  if (!anchors.size) throw new Error('Diff has no supported added-line anchors; nothing posted.');
+  const parts = reviewParts(await readPatch(repo, number, base, head, io.gh), pr);
   await assertRevision();
   const model = await resolveModel(family, io.omp);
 
   const cwd = await mkdtemp(join(tmpdir(), 'pr-review-bot-'));
   try {
-    const input = join(cwd, 'review-input.txt');
-    await writeFile(input, `${instructions}\nPR: ${repo}#${number}\nDIFF\n${patch}`);
-    const raw = await io.omp(
-      [
-        '--cwd',
-        cwd,
-        '--no-session',
-        '--no-extensions',
-        '--no-context-files',
-        '--no-skills',
-        '--no-rules',
-        '--no-tools',
-        '--no-lsp',
-        '--offline',
-        '--model',
-        model,
-        '--thinking',
-        'high',
-        '--max-time',
-        '8m',
-        '-p',
-        `@${input}`,
-        'Review the attached diff using the specified JSON contract.',
-      ],
-      { cwd, timeout: 540_000 },
-    );
-    const decoded = decodeReview(raw, model, anchors);
-    const result = { ...context, bot: account.login, model, ...decoded };
-    if (!publish || result.verdict === 'inconclusive') return result;
+    const summaries = new Set<string>();
+    const findings: RankedFinding[] = [];
+    const deadline = Date.now() + 20 * 60_000;
+    for (const [index, part] of parts.entries()) {
+      if (index) await assertRevision();
+      const scope =
+        parts.length === 1
+          ? ''
+          : `\nPart ${index + 1}/${parts.length} of one PR. Review only this part; some files may continue in another part. ` +
+            'Report only added lines in the supplied hunks using their original RIGHT line numbers. Summarize this part only.';
+      const input = join(cwd, `review-input-${index + 1}.txt`);
+      await writeFile(input, `${instructions}\nPR: ${repo}#${number}${scope}\nDIFF\n${part.text}`);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('Review time limit exceeded; nothing posted.');
+      const raw = await io.omp(
+        [
+          '--cwd',
+          cwd,
+          '--no-session',
+          '--no-extensions',
+          '--no-context-files',
+          '--no-skills',
+          '--no-rules',
+          '--no-tools',
+          '--no-lsp',
+          '--offline',
+          '--model',
+          model,
+          '--thinking',
+          'high',
+          '--max-time',
+          '8m',
+          '-p',
+          `@${input}`,
+          'Review the attached diff using the specified JSON contract.',
+        ],
+        { cwd, timeout: Math.min(540_000, remaining) },
+      );
+      const decoded = decodeReview(raw, model, part.anchors);
+      if (decoded.verdict === 'inconclusive') {
+        return {
+          ...context,
+          bot: account.login,
+          model,
+          verdict: decoded.verdict,
+          summary: decoded.summary,
+          inline: [],
+        };
+      }
+      summaries.add(decoded.summary);
+      findings.push(...decoded.ranked);
+    }
+    let summary = [...summaries].join('\n\n');
+    if (parts.length > 1) {
+      summary = `전체 변경을 ${parts.length}개 구간으로 나누어 검토했습니다.\n\n${summary}`;
+      if (findings.length > 12) {
+        summary += `\n\n지적 ${findings.length}건 중 우선순위가 높은 12건을 표시합니다.`;
+        findings.sort((a, b) => a.severity.localeCompare(b.severity));
+        findings.length = 12;
+      }
+    }
+    const inline = findings.map((finding) => finding.comment);
+    const verdict = inline.length ? 'findings' : 'clean';
+    const result = { ...context, bot: account.login, model, summary, inline, verdict } as const;
+    if (!publish) return result;
 
     if (await publishedModel()) return result;
     let body = `<!-- pr-review-bot family=${family} model=${model} -->\n### 변경 요약\n${result.summary}`;

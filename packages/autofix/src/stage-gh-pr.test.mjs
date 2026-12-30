@@ -25,6 +25,7 @@ const report = {
   access: 'anonymous',
   viewport: 'mobile',
   harnessSha: sha('5'),
+  appSha: sha('1'),
   status: 'reproduced',
   termination: 'step-budget',
   candidates: [
@@ -143,6 +144,24 @@ test('Stage candidates and patch bytes must stay in replayed web-only scope', ()
     () => checkedPatch(sha('1'), patch, Buffer.concat([patch, Buffer.from(' ')]), verify(sha('1'), patch).proof),
     /receipt/,
   );
+});
+
+test('missing or stale Stage evidence never starts verification or writes a PR', () => {
+  for (const appSha of [undefined, sha('3')]) {
+    const server = remote();
+    assert.throws(
+      () =>
+        publishStageFix({
+          ...server,
+          report: { ...report, appSha },
+          patch,
+          issue: ISSUE,
+          verify: () => assert.fail('stale evidence reached verification'),
+        }),
+      /replayed|does not match the current develop/,
+    );
+    assert.deepEqual(server.writes, []);
+  }
 });
 
 test('a sweep report yields its chosen finding; a missing login guard is only an anonymous finding', () => {

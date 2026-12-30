@@ -120,6 +120,18 @@ class IssueEvidenceTest(unittest.TestCase):
         }
         self.assertEqual(PUBLISH['open_issue_routes'](issues), ['/', '/room'])
 
+    def test_open_and_dismissed_signatures_do_not_hide_other_regressions_on_dynamic_routes(self):
+        dismissed = PUBLISH['issue_key']('horizontal-page-overflow', '/clubs/edit/:page')
+        active = PUBLISH['issue_key']('uncaught-error-reported', '/timetable')
+        completed = PUBLISH['issue_key']('navigation-did-not-complete', '/clubs/edit/:page')
+        issues = {
+            dismissed: {'state': 'closed', 'state_reason': 'not_planned',
+                        'title': '[Stage 탐색] /clubs/edit/:page: 가로 스크롤'},
+            active: {'state': 'open', 'title': '[Stage 탐색] /timetable: 시간표 오류'},
+            completed: {'state': 'closed', 'state_reason': 'completed'},
+        }
+        self.assertEqual(set(PUBLISH['issue_exclusions'](issues)), {'/timetable', active, '6be48c7c31389804'})
+
     def test_legacy_screen_field_must_match_the_issue_marker(self):
         signature = 'horizontal-page-overflow'
         issues = {}

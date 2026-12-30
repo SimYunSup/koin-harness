@@ -20,11 +20,22 @@ exec 9>"$base/run.lock"
 flock -n 9
 issue_routes=()
 if [[ "$mode" == all ]]; then
-  if ! routes=$(timeout 30s "$base/publish-issues" --open-issue-routes); then
-    echo 'KOIN Stage QA: open issue lookup failed; continuing without issue exclusions.' >&2
-    routes=''
+  if ! exclusions=$(timeout 30s "$base/publish-issues" --issue-exclusions); then
+    echo 'KOIN Stage QA: issue lookup failed; skipping this sweep to avoid replaying known findings.' >&2
+    exit 1
   fi
-  issue_routes=(--env "KOIN_QA_ISSUE_ROUTES=$routes")
+  routes='' keys=''
+  while IFS= read -r item; do
+    if [[ "$item" == /* ]]; then
+      routes+="$item"$'\n'
+    elif [[ "$item" =~ ^[0-9a-f]{16}$ ]]; then
+      keys+="$item"$'\n'
+    elif [[ -n "$item" ]]; then
+      echo 'KOIN Stage QA: malformed issue exclusion' >&2
+      exit 1
+    fi
+  done <<< "$exclusions"
+  issue_routes=(--env "KOIN_QA_ISSUE_ROUTES=${routes%$'\n'}" --env "KOIN_QA_ISSUE_KEYS=${keys%$'\n'}")
 fi
 /usr/bin/docker run --rm --init --pull never --read-only --user "$(id -u):$(id -g)" \
   --memory 2048m --cpus 2 --pids-limit 384 --shm-size 256m --cap-drop ALL --cap-add SYS_CHROOT \

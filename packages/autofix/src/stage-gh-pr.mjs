@@ -78,6 +78,7 @@ export function stageCandidate(report, index) {
     !['anonymous', 'authenticated'].includes(report.access) ||
     !['mobile', 'desktop'].includes(report.viewport) ||
     !SHA.test(report.harnessSha ?? '') ||
+    !SHA.test(report.appSha ?? '') ||
     report.status !== 'reproduced' ||
     !TERMINATIONS.has(report.termination) ||
     candidates.length < 1 ||
@@ -238,6 +239,12 @@ function existingPull(api, candidate) {
   return api('GET', `repos/${UPSTREAM}/pulls?state=all&head=${head}&base=${BASE}`)[0];
 }
 
+function verifiedBase(api, report) {
+  const base = objectSha(api('GET', `repos/${UPSTREAM}/git/ref/heads/${BASE}`).object.sha);
+  if (report.appSha !== base) errors('Stage evidence does not match the current develop commit');
+  return base;
+}
+
 export function publishStageFix({ api, verify, report, patch, issue, index }) {
   const candidate = stageCandidate(report, index);
   webPatch(patch);
@@ -247,7 +254,7 @@ export function publishStageFix({ api, verify, report, patch, issue, index }) {
   const repository = `repos/${FORK}`;
   const existing = existingPull(api, candidate);
   if (existing) return { status: 'already-reported', url: existing.html_url };
-  const baseSha = objectSha(api('GET', `${upstream}/git/ref/heads/${BASE}`).object.sha);
+  const baseSha = verifiedBase(api, report);
   const { verified, proof } = verify(baseSha, patch);
   const manifest = checkedPatch(baseSha, patch, verified, proof);
   const treeBase = objectSha(api('GET', `${upstream}/git/commits/${baseSha}`).tree.sha);
@@ -352,7 +359,7 @@ async function verifiedWorktree(checkout, report, patch, issue, index) {
   const git = (...args) => run('git', ['-C', checkout, ...args], { env: gitEnv });
   let made = false;
   try {
-    const baseSha = objectSha(api('GET', `repos/${UPSTREAM}/git/ref/heads/${BASE}`).object.sha);
+    const baseSha = verifiedBase(api, report);
     git('fetch', '--no-tags', 'https://github.com/BCSDLab/BCSD_united.git', 'refs/heads/develop');
     if (git('rev-parse', 'FETCH_HEAD').trim() !== baseSha) errors('Develop changed while preparing verification');
     git('worktree', 'add', '--detach', worktree, baseSha);

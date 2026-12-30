@@ -189,6 +189,10 @@ pnpm development:explore --checkout . --deployed-stage --viewport mobile \
 
 Rocky Desktop의 전용 QA 계정 cron이 `~/.local/share/koin-stage-qa/daily`(`packages/web/ops/daily.sh`)를 실행한다. 실행 시각에 따라 로그인·비로그인 × 모바일·데스크톱 조합을 돌아가며 `run`(`packages/web/ops/run.sh`)이 고정 Playwright 이미지의 Docker 컨테이너에서 배포된 Stage의 모든 화면을 탐색한다. 결과는 체크아웃의 `.runs/<run>`(호스트의 `~/.local/share/koin-stage-qa/reports/<run>`)에 남는다. 같은 Stage 배포·접근·화면 크기에서는 이전 실행이 시도한 화면을 진입점으로 다시 열지 않는다. 다른 화면에서 그 화면으로 이동하는 것은 막지 않는다. 열린 이슈가 없는 모든 화면을 한 번씩 시도하면 다음 실행부터 처음부터 다시 돈다. 이때 플래너는 이전 실행에서 덜 누른 컨트롤을 먼저 고른다. 재현된 후보는 `publish-issues`(`packages/web/ops/publish-issues.py`)가 `whatever-thinking-ai` 계정으로 BCSD_united 이슈를 만든다. 열린 이슈의 경로는 다음 탐색에서 열지도, 이동하지도 않는다. 이어서 `fix-findings`(`packages/web/ops/fix-findings.py`)가 등록 후 7일이 지난 미해결 이슈의 수정 패치를 만들고, 체크아웃의 `packages/autofix/src/stage-gh-pr.mjs`가 독립 검증한 뒤에만 봇 fork에서 PR을 연다.
 
+열린 이슈와 `not_planned`로 닫은 이슈는 판정과 정규화된 화면 경로가 모두 같으면 후보로 다시 세거나 재현하지 않는다. 예를 들어 `/clubs/edit/:page`의 가로 넘침을 제외해도 같은 화면의 새로운 오류는 탐색할 수 있다. `completed`로 닫은 문제는 회귀를 확인한다. GitHub에서 제외 목록을 읽지 못하면 그 회차를 건너뛴다.
+
+자동 수정에는 현재 Stage 배포와 `develop` 커밋이 일치하고 해당 커밋에서 재현된 기록이 있어야 한다. 같은 이슈와 배포 조합은 날짜가 바뀌어도 한 번만 수정하고, 새 배포에서 재현되더라도 하루(KST) 최대 한 번으로 제한한다. 실행기 준비 실패는 모델 수정 시도로 기록하지 않는다. 자동 수정과 검증에는 Rocky Desktop의 `koin-autofix-executor:latest`와 `koin-error-verifier:latest`가 모두 필요하다. [두 이미지 복구 방법](../packages/autofix/README.md#rocky-실행기-이미지-갱신과-실제-pr-작업-투입)
+
 배포·롤백은 `packages/web/ops/install.sh`로 한다.
 
 ```sh

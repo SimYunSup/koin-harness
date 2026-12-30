@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -173,6 +173,7 @@ export interface ExploreOptions<S extends ExploreSession = ExploreSession> {
   protectedViews?: ReadonlySet<string> | null;
   skipRoutes?: ReadonlyMap<string, string>;
   coveredRoutes?: ReadonlySet<string>;
+  knownIssueKeys?: ReadonlySet<string>;
 }
 
 export interface ExploreResult {
@@ -286,6 +287,10 @@ function routeShape(href: string) {
 
 const routePath = (url: string) => new URL(url, ORIGIN).pathname.replace(/\/+$/, '') || '/';
 
+/** Stage issue identity is the SHA-256 prefix of the signature and normalized view. */
+export const issueKey = (signature: FindingSignature, view: string) =>
+  createHash('sha256').update(`${signature}\n${view}`, 'utf8').digest('hex').slice(0, 16);
+
 function stateWithView(state: PageState): ViewState {
   return { ...state, view: routeShape(state.href) };
 }
@@ -395,10 +400,13 @@ export function findCandidate(
   step?: Step,
   originalIntent?: Step,
   protectedViews?: ReadonlySet<string> | null,
+  knownIssueKeys?: ReadonlySet<string>,
 ): Finding | null {
-  if (after.renderedError && !before?.renderedError) return { signature: 'rendered-error-boundary' };
+  const newIssue = (signature: FindingSignature) => !knownIssueKeys?.has(issueKey(signature, after.view));
+  if (after.renderedError && !before?.renderedError && newIssue('rendered-error-boundary'))
+    return { signature: 'rendered-error-boundary' };
   // `reportedErrors` counts only what this load or step reported, so an earlier error is not reported again.
-  if ((after.reportedErrors ?? 0) > 0)
+  if ((after.reportedErrors ?? 0) > 0 && newIssue('uncaught-error-reported'))
     return {
       signature: 'uncaught-error-reported',
       ...(after.errorReports?.length ? { errors: after.errorReports.slice(0, 3) } : {}),
@@ -407,10 +415,12 @@ export function findCandidate(
     protectedViews?.has(after.view) &&
     after.view !== before?.view &&
     !after.authPrompt &&
-    !after.capabilities.includes('login-form')
+    !after.capabilities.includes('login-form') &&
+    newIssue('anonymous-protected-screen')
   )
     return { signature: 'anonymous-protected-screen' };
-  if (after.overflow && !before?.overflow) return { signature: 'horizontal-page-overflow' };
+  if (after.overflow && !before?.overflow && newIssue('horizontal-page-overflow'))
+    return { signature: 'horizontal-page-overflow' };
   if (!step || !before) return null;
   const { control } = step;
   const goal = originalIntent?.goal ?? step.goal;
@@ -424,7 +434,8 @@ export function findCandidate(
     after.href !== before.href &&
     !after.capabilities.includes(capability) &&
     after.surfaces.some((surface) => surface !== intent) &&
-    !after.surfaces.includes(intent)
+    !after.surfaces.includes(intent) &&
+    newIssue('intent-destination-mismatch')
   )
     return { signature: 'intent-destination-mismatch', expected: capability };
   // A sign-in gate the click opened (anonymous use of a members-only link) is the link's answer.
@@ -433,7 +444,8 @@ export function findCandidate(
     before.href === after.href &&
     !after.authPrompt &&
     before.shownDialog === after.shownDialog &&
-    !(after.capabilities.includes('login-prompt') && !before.capabilities.includes('login-prompt'))
+    !(after.capabilities.includes('login-prompt') && !before.capabilities.includes('login-prompt')) &&
+    newIssue('navigation-did-not-complete')
   )
     return { signature: 'navigation-did-not-complete' };
   const announced: Partial<Record<ControlExpectation, ControlState>> = {
@@ -443,7 +455,13 @@ export function findCandidate(
   };
   const state = control ? announced[control.expectation] : undefined;
   const observed = control && after.controls.find((item) => sameControl(item, control));
-  if (state && observed && observed.state === control?.state && before.href === after.href)
+  if (
+    state &&
+    observed &&
+    observed.state === control?.state &&
+    before.href === after.href &&
+    newIssue('announced-control-state-unchanged')
+  )
     return { signature: 'announced-control-state-unchanged', expected: state };
   return null;
 }
@@ -534,6 +552,7 @@ async function replay<S extends ExploreSession>(
   signal: AbortSignal | undefined,
   deployed: boolean,
   protectedViews: ReadonlySet<string> | null | undefined,
+  knownIssueKeys: ReadonlySet<string> | undefined,
 ): Promise<{ status: ReplayStatus; screenshot: string | null }> {
   let session: S | undefined;
   try {
@@ -542,7 +561,7 @@ async function replay<S extends ExploreSession>(
     let state = stateWithView(await session.observe());
     noteReported(state, session, session.initialCounters, session.counters());
     if (startupBlock(session, deployed)) return { status: 'blocked', screenshot: null };
-    let finding = findCandidate(null, state, undefined, undefined, protectedViews);
+    let finding = findCandidate(null, state, undefined, undefined, protectedViews, knownIssueKeys);
     let promptIntent: Step | undefined;
     for (const { step, before, after } of candidate.prefix) {
       signal?.throwIfAborted();
@@ -567,6 +586,7 @@ async function replay<S extends ExploreSession>(
             step,
             step.action === 'confirm-auth' ? promptIntent : undefined,
             protectedViews,
+            knownIssueKeys,
           );
       if (!state.authPrompt && result.after.authPrompt) promptIntent = step;
       else if (!result.after.authPrompt) promptIntent = undefined;
@@ -605,6 +625,7 @@ export async function explore<S extends ExploreSession>({
   protectedViews,
   skipRoutes,
   coveredRoutes,
+  knownIssueKeys,
 }: ExploreOptions<S>): Promise<ExploreResult> {
   const sweep = Array.isArray(entries) && entries.length > 0;
   // Only the single segment of a non-sweep run has no entry; every sweep-only path below asserts it.
@@ -634,6 +655,7 @@ export async function explore<S extends ExploreSession>({
   };
   const record = async (finding: Finding, state: ViewState, steps: TraceRow[] = []) => {
     if (
+      knownIssueKeys?.has(issueKey(finding.signature, state.view)) ||
       found.some(
         (item) =>
           item.signature === finding.signature && item.view === state.view && item.expected === finding.expected,
@@ -754,7 +776,7 @@ export async function explore<S extends ExploreSession>({
         coverage.push({ entry: segment.entry!, view: entryView, steps: 0, outcome: redirected });
         continue;
       }
-      const baselineFinding = findCandidate(null, before, undefined, undefined, protectedViews);
+      const baselineFinding = findCandidate(null, before, undefined, undefined, protectedViews, knownIssueKeys);
       if (baselineFinding) await record(baselineFinding, before);
       let end = 'step-budget';
       let reason: string | undefined;
@@ -946,6 +968,7 @@ export async function explore<S extends ExploreSession>({
                 step,
                 step.action === 'confirm-auth' ? promptIntent : undefined,
                 protectedViews,
+                knownIssueKeys,
               );
           prefix.push({ step, before: fingerprint(before), after: fingerprint(after) });
           if (finding) await record(finding, after, trace.slice(traceStart));
@@ -997,7 +1020,15 @@ export async function explore<S extends ExploreSession>({
     screenshots: [],
   };
   for (const candidate of found) {
-    const confirmation = await replay(openSession, candidate, capture, signal, deployed, protectedViews);
+    const confirmation = await replay(
+      openSession,
+      candidate,
+      capture,
+      signal,
+      deployed,
+      protectedViews,
+      knownIssueKeys,
+    );
     const status = confirmation.status === 'matched' ? 'reproduced' : 'suspected';
     evidence.candidates.push({
       status,
@@ -1232,6 +1263,15 @@ function issueExclusions(value: string) {
   return skips;
 }
 
+function issueKeys(value: string) {
+  return new Set(
+    value
+      .split('\n')
+      .map((key) => key.trim())
+      .filter((key) => /^[0-9a-f]{16}$/.test(key)),
+  );
+}
+
 /**
  * A scheduled sweep opens each screen once per cycle. When every screen without an open issue was
  * attempted, the next cycle starts empty so later runs keep exploring (the planner still prefers
@@ -1320,6 +1360,7 @@ async function main() {
   const scope = scheduled ? { appSha: deployedSha, viewport: values.viewport, stepsPerEntry } : undefined;
   const memory = await loadMemory(path.dirname(outDir), path.basename(outDir), values.access, scope);
   const skipRoutes = scheduled ? issueExclusions(issueRoutes) : undefined;
+  const knownIssueKeys = scheduled ? issueKeys(process.env.KOIN_QA_ISSUE_KEYS ?? '') : undefined;
   const sweep = scheduled && skipRoutes ? sweepScope(entries, memory, skipRoutes) : undefined;
   const coveredRoutes = sweep ? new Set([...sweep.covered].map(routePath)) : undefined;
   const entry = entries ? entries[0] : chooseEntry(memory);
@@ -1411,6 +1452,7 @@ async function main() {
       stepsPerEntry,
       skipRoutes,
       coveredRoutes,
+      knownIssueKeys,
       protectedViews: authenticated ? undefined : await loginOnlyViews(),
       capture: (session, name) => session.screenshot(path.join(outDir, name)),
     });

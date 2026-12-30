@@ -12,6 +12,7 @@ import {
   sweepScope,
   explore,
   findCandidate,
+  issueKey,
   loadMemory,
   loginOnlyViews,
   screenEntries,
@@ -671,6 +672,105 @@ test('missing login guards never use up the candidate budget of a sweep', async 
   assert.equal(result.termination, 'entries-complete');
   assert.equal(result.candidates.length, 7);
   assert.equal(result.candidates.at(-1)?.signature, 'horizontal-page-overflow');
+});
+
+test('known issue identity uses the normalized view and skips only that signature', () => {
+  assert.equal(issueKey('horizontal-page-overflow', '/clubs/edit/:page'), '6be48c7c31389804');
+  const known = new Set(['6be48c7c31389804']);
+  const edit = (id: number, options: Partial<PageState> = {}): ViewState => ({
+    ...observation(`/clubs/edit/${id}`, { overflow: true, ...options }),
+    view: '/clubs/edit/:page',
+  });
+  assert.equal(findCandidate(null, edit(39), undefined, undefined, undefined, known), null);
+  assert.equal(findCandidate(null, edit(40), undefined, undefined, undefined, known), null);
+  assert.deepEqual(findCandidate(null, edit(40, { renderedError: true }), undefined, undefined, undefined, known), {
+    signature: 'rendered-error-boundary',
+  });
+  assert.deepEqual(findCandidate(null, edit(40)), { signature: 'horizontal-page-overflow' });
+  assert.notEqual(
+    issueKey('horizontal-page-overflow', '/clubs/edit/:page'),
+    issueKey('horizontal-page-overflow', '/clubs/new'),
+  );
+});
+
+test('a known club overflow after navigation cannot hide a new mismatch on that screen', async () => {
+  const captured: string[] = [];
+  let opened = 0;
+  const result = await explore({
+    entries: ['/clubs'],
+    stepsPerEntry: 1,
+    steps: 1,
+    knownIssueKeys: new Set([issueKey('horizontal-page-overflow', '/clubs/edit/:page')]),
+    async openSession() {
+      opened += 1;
+      let current = observation('/clubs', { controls: [control('passwordChange', `${ORIGIN}/clubs/edit/39`)] });
+      return {
+        initialCounters: ZERO,
+        observe: async () => current,
+        counters: () => ZERO,
+        async goto() {
+          assert.fail('no revisit needed');
+        },
+        async perform() {
+          current = observation('/clubs/edit/39', { overflow: true, surfaces: ['accountProfile'] });
+          return true;
+        },
+        close: async () => {},
+      };
+    },
+    planner: async (view) => choose(view, 'passwordChange'),
+    capture: async (_session, name) => {
+      captured.push(name);
+    },
+  });
+  assert.equal(opened, 2, 'only the new mismatch is replayed');
+  assert.deepEqual(captured, ['01-observed-1.png', '02-replay-1.png']);
+  assert.deepEqual(
+    result.candidates.map(({ signature, view, replay }) => [signature, view, replay]),
+    [['intent-destination-mismatch', '/clubs/edit/:page', 'matched']],
+  );
+  assert.equal(result.status, 'reproduced');
+});
+
+test('repeated known club issues cannot exhaust candidate budget before a new finding', async () => {
+  const entries = Array.from({ length: 7 }, (_, index) => `/clubs/edit/${index + 1}`);
+  const opened: string[] = [];
+  const captured: string[] = [];
+  const result = await explore({
+    entries,
+    stepsPerEntry: 1,
+    steps: entries.length,
+    knownIssueKeys: new Set([issueKey('horizontal-page-overflow', '/clubs/edit/:page')]),
+    async openSession(entry: string) {
+      opened.push(entry);
+      let current = observation(entry, { overflow: true, renderedError: entry === entries.at(-1) });
+      return {
+        initialCounters: ZERO,
+        observe: async () => current,
+        counters: () => ZERO,
+        async goto(next) {
+          current = observation(next, { overflow: true, renderedError: next === entries.at(-1) });
+        },
+        perform: async () => assert.fail('no controls to act on'),
+        close: async () => {},
+      };
+    },
+    planner: async () => assert.fail('no controls means no planner call'),
+    capture: async (_session, name) => {
+      captured.push(name);
+    },
+  });
+  assert.equal(result.termination, 'entries-complete');
+  assert.deepEqual(
+    result.coverage?.map(({ outcome }) => outcome),
+    entries.map(() => 'no-controls'),
+  );
+  assert.deepEqual(
+    result.candidates.map(({ signature, view, entry, replay }) => [signature, view, entry, replay]),
+    [['rendered-error-boundary', '/clubs/edit/:page', entries.at(-1), 'matched']],
+  );
+  assert.deepEqual(captured, ['01-observed-1.png', '02-replay-1.png']);
+  assert.deepEqual(opened, [entries[0], entries.at(-1)], 'known entries use the existing browser and need no replay');
 });
 
 test('a scheduled sweep avoids open-issue routes everywhere but skips covered screens only as entries', async () => {
