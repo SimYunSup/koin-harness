@@ -13,10 +13,12 @@ flock -w 60 7
 flock -w 60 9
 stage=$(mktemp -d "$runner/install.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-for name in issue-executor.mjs issue-report.mjs issue-trace.mjs stage-gh-pr.mjs; do
+for name in issue-executor.mjs issue-report.mjs issue-trace.mjs issue-replay.mjs stage-gh-pr.mjs; do
   install -m 600 "$here/../src/$name" "$stage/$name"
 done
 install -m 700 "$here/run-issues" "$stage/run-issues"
+install -m 700 "$here/replay-issue" "$stage/replay-issue"
+install -m 600 "$here/../../web/src/provider-replay.ts" "$stage/provider-replay.ts"
 install -m 700 "$here/../../web/ops/fix-findings.py" "$stage/fix-findings"
 crontab -l > "$stage/current"
 awk '!/# koin-(issue-executor|provider-fixes)$/ { print }' "$stage/current" > "$stage/next"
@@ -24,7 +26,8 @@ cat >> "$stage/next" <<'CRON'
 * * * * * $HOME/.local/share/koin-issue-executor/run-issues > $HOME/.local/share/koin-issue-executor/last-run.log 2>&1 # koin-issue-executor
 5 * * * * /usr/bin/flock -n $HOME/.local/share/koin-stage-qa/fix.lock $HOME/.local/share/koin-stage-qa/fix-findings --provider-issues >> $HOME/.local/share/koin-issue-executor/fixes.log 2>&1 # koin-provider-fixes
 CRON
-for name in issue-report.mjs issue-trace.mjs issue-executor.mjs run-issues; do
+mv -fT -- "$stage/provider-replay.ts" "$qa/checkout/packages/web/src/provider-replay.ts"
+for name in issue-report.mjs issue-trace.mjs issue-replay.mjs replay-issue issue-executor.mjs run-issues; do
   mv -fT -- "$stage/$name" "$runner/$name"
 done
 mv -fT -- "$stage/stage-gh-pr.mjs" "$publisher/stage-gh-pr.mjs"

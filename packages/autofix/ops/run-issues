@@ -9,5 +9,7 @@ export GH_CONFIG_DIR="$home/.local/share/koin-stage-qa/github"
 case $#:$* in
   0:) exec /usr/bin/flock -n -x ./run.lock "$home/.local/share/koin-stage-qa/bun" ./issue-executor.mjs ;;
   1:--list|1:--status) exec "$home/.local/share/koin-stage-qa/bun" ./issue-executor.mjs "$1" ;;
+  2:--preview\ *|2:--evidence\ *) exec "$home/.local/share/koin-stage-qa/bun" ./issue-executor.mjs "$1" "$2" ;;
+  2:--refresh\ *) exec /usr/bin/flock -w 60 -x ./run.lock "$home/.local/share/koin-stage-qa/bun" ./issue-executor.mjs "$1" "$2" ;;
   *) echo 'Invalid issue runner invocation' >&2; exit 2 ;;
 esac

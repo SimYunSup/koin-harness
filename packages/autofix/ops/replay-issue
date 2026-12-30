@@ -1,0 +1,28 @@
+#!/usr/bin/bash
+set -euo pipefail
+umask 077
+
+# Installed under ~/.local/share/koin-issue-executor; the only checkout visible to
+# Chrome is the separately provisioned, read-only Stage QA checkout.
+qa="$HOME/.local/share/koin-stage-qa"
+if [[ "$PWD" != "$HOME/.local/share/koin-issue-executor" || ! -d "$qa/checkout" || ! -x "$qa/bun" || ! -r "$qa/chromium-seccomp.json" ]]; then
+  printf '%s\n' '{"status":"inconclusive","summary":"Stage: 격리된 조회 환경을 확인할 수 없음."}'
+  exit 0
+fi
+
+if result=$(/usr/bin/docker run --rm --init --pull never --read-only --interactive \
+  --user "$(id -u):$(id -g)" --memory 2048m --cpus 2 --pids-limit 384 --shm-size 256m \
+  --cap-drop ALL --cap-add SYS_CHROOT --security-opt no-new-privileges \
+  --security-opt "seccomp=$qa/chromium-seccomp.json" \
+  --tmpfs /tmp:rw,nosuid,nodev,size=640m \
+  --mount "type=bind,src=$qa/checkout,dst=/work,readonly" \
+  --mount "type=bind,src=$qa/bun,dst=/opt/bun,readonly" \
+  --env HOME=/tmp --env BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 \
+  --env CHROME_BIN=/ms-playwright/chromium-1248/chrome-linux64/chrome \
+  --workdir /work \
+  mcr.microsoft.com/playwright@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f \
+  /opt/bun packages/web/src/provider-replay.ts 2>/dev/null); then
+  printf '%s\n' "$result"
+else
+  printf '%s\n' '{"status":"inconclusive","summary":"Stage: 격리된 브라우저 조회가 실패하여 확인 불가."}'
+fi

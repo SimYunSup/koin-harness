@@ -2,6 +2,10 @@
 
 `BCSD_united/apps/error-automation` Worker가 인증한 Cloudflare Issues·Sentry 알림은 `whatever-thinking-ai`가 **먼저 GitHub 이슈로만 등록**한다. 매분 한 건씩 원본 상태를 확인한다. 이미 해결·무시된 오류와 저위험 스캔은 제외한다. 공개 보고에는 원본 로그나 사용자 정보를 넣지 않는다. 게시 응답이 유실되면 같은 이슈의 영수증을 복구하며 새 이슈를 반복해서 만들지 않는다.
 
+공개 이슈에는 요청 경로, 민감한 값을 가린 오류 원문, 소스 위치와 재현 결과를 표시한다. 공개 상점·게시글의 HTTP 오류는 비로그인 문서·API 요청에서 상태와 메시지를 함께 비교한다. 다른 공개 화면은 격리된 Stage 브라우저에서 확인하며 쓰기·인증·외부 주소는 재생하지 않는다. 입력이 부족하거나 다른 화면에 도착하면 미재현이 아닌 확인 불가로 표시한다.
+
+`run-issues --preview 번호`는 게시된 이슈의 모든 근거를 다시 조회하고 재현한다. `--refresh 번호`는 같은 검사를 거쳐 기존 봇 이슈의 제목과 본문만 갱신한다. 영수증이나 본문이 다르거나 사람이 편집한 경우 새 글·댓글을 남기지 않고 중단한다.
+
 수정 실행기는 매시간 게시 원장에 있는 미할당 봇 이슈를 조회한다. GitHub 등록 또는 마지막 재오픈 후 **14일(336시간)** 동안 열린 경우만 수정한다. 진행 중·병합된 연결 PR, 기존 수정 브랜치의 PR, 같은 이슈·기준 커밋의 반복 시도는 제외한다. 현재 `develop`에서 새 회귀 검사가 수정 전 실패하고 수정 후 통과해야 한다. 독립 검증 후 이슈 상태와 기준 커밋을 다시 확인하고 `fix/provider-issue-<번호>`에서 `Fixes #<번호>`가 있는 일반 PR을 연다. 자동 병합은 하지 않는다. Stage 탐색의 별도 7일 기준은 유지한다.
 
 기존 Rocky Desktop에서 `packages/autofix/ops/install-issues.sh`로 이슈 등록·수정 실행기를 함께 설치한다. `~/.local/share/koin-issue-executor/issue.token`은 전용 `ISSUE_EXECUTOR_TOKEN`의 비공개 파일이며 모델이나 검증기와 공유하지 않는다. `run-issues --status`로 인증, `run-issues --list`로 게시된 이슈만 확인한다. `~/.local/share/koin-stage-qa/fix-findings --check-provider-issues`는 GitHub를 변경하거나 모델을 호출하지 않고 수정 대상을 출력한다.

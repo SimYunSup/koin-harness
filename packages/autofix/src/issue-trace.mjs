@@ -5,8 +5,7 @@ const labels = {
   log: '로그 기록',
   span: '실행 구간 시작',
 };
-const publicRoute =
-  /^(?:(?:GET|POST|HEAD|PUT|PATCH|DELETE) (?:\/(?:api\/image|api\/graduation\/agree|auth|graduation|timetable|store|room|cafeteria)?|환경 파일 탐색 경로|(?:API|웹) 경로 \(비공개\))|기타 요청)$/;
+const publicRoute = /^(?:(?:GET|POST|HEAD|PUT|PATCH|DELETE) )?\/(?:[a-z0-9:-]+(?:\/[a-zA-Z0-9:-]+)*)?$/;
 
 /** Render only the bounded, public event projection. Never include a log message or raw route. */
 export function renderTrace(trace) {
@@ -14,6 +13,7 @@ export function renderTrace(trace) {
   if (
     !['koin-web', 'koin-api'].includes(worker) ||
     typeof route !== 'string' ||
+    route.length > 215 ||
     !publicRoute.test(route) ||
     (version !== null && (typeof version !== 'string' || !/^[a-f0-9]{8}$/.test(version))) ||
     !Number.isSafeInteger(at) ||
@@ -42,7 +42,7 @@ export function renderTrace(trace) {
     '### Cloudflare Worker 실행 기록',
     '',
     `- Worker: ${worker}`,
-    `- 분류된 경로: ${route}`,
+    `- 요청 경로: \`${route}\``,
     `- 발생 시각: ${time(at)}`,
     `- HTTP 상태: ${status === null ? '기록 없음' : status}`,
     ...(version ? [`- 버전 접두어: ${version}`] : []),

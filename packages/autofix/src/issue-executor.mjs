@@ -3,7 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
-import { renderIssue } from './issue-report.mjs';
+import { issueSignature, managedBody, managedIssue, renderGroup, renderIssue } from './issue-report.mjs';
+import { reproduce } from './issue-replay.mjs';
 
 const EXECUTOR_ID = 'koin-rocky-umpc';
 const ORIGIN = 'https://bcsd-error-automation.bcsdlab.workers.dev';
@@ -87,7 +88,7 @@ function page(value, after) {
 }
 
 /** Dependencies are injectable so delivery and crash recovery can be tested without network credentials. */
-export function createIssueExecutor({ request, api, pending }) {
+export function createIssueExecutor({ request, api, pending, replay = reproduce }) {
   async function checkAuth() {
     if ((await api('GET', 'user'))?.login !== ACCOUNT) throw new Error('Unexpected GitHub publisher');
   }
@@ -113,8 +114,82 @@ export function createIssueExecutor({ request, api, pending }) {
     await pending.clear();
     return { status: 'published', issueUrl: saved.issueUrl };
   }
+  async function evidence(number) {
+    if (!Number.isSafeInteger(number) || number < 1) fail();
+    let after = 0;
+    const records = [];
+    do {
+      const item = await request({ ...envelope, action: 'evidence', number, after });
+      if (
+        item?.status !== 'evidence' ||
+        item.number !== number ||
+        !/^[a-f0-9]{64}$/.test(item.marker) ||
+        (item.nextAfter !== null && (!Number.isSafeInteger(item.nextAfter) || item.nextAfter <= after))
+      )
+        fail();
+      if (item.draft) renderIssue(item.draft);
+      records.push({ draft: item.draft, marker: `<!-- koin-provider-issue:${item.marker} -->` });
+      after = item.nextAfter;
+    } while (after !== null && records.length < 100);
+    if (after !== null) fail();
+    return records;
+  }
+  async function refresh(number, publish) {
+    await checkAuth();
+    const endpoint = `repos/${UPSTREAM}/issues/${number}`;
+    const existing = await api('GET', endpoint);
+    if (
+      existing?.pull_request ||
+      existing?.state !== 'open' ||
+      existing.user?.login !== ACCOUNT ||
+      existing.number !== number ||
+      issueUrl(existing.html_url) !== `https://github.com/${UPSTREAM}/issues/${number}`
+    )
+      fail();
+    const records = await evidence(number);
+    const original = records.find((item) => managedIssue(existing, item.marker));
+    if (!original || records.some((r) => !r.draft?.evidence)) throw new Error('No complete matching bot report');
+    const entries = [];
+    for (const { draft } of records) entries.push({ draft, replay: await replay(draft) });
+    const report = renderGroup(entries);
+    const body = managedBody(report, original.marker);
+    const result = {
+      number,
+      count: entries.length,
+      title: report.title,
+      results: entries.map(({ draft, replay }) => ({
+        path: draft.evidence.path,
+        status: draft.evidence.status,
+        message: draft.evidence.message.slice(0, 180),
+        frame: draft.evidence.frames[0],
+        replay,
+      })),
+    };
+    if (!publish) return result;
+    const current = await api('GET', endpoint);
+    if (
+      current?.state !== 'open' ||
+      current.body !== existing.body ||
+      current.title !== existing.title ||
+      current.user?.login !== ACCOUNT ||
+      current.id !== existing.id ||
+      current.pull_request
+    )
+      fail();
+    const updated = await api('PATCH', endpoint, { title: report.title, body });
+    if (updated?.number !== number || updated.body !== body || updated.title !== report.title) fail();
+    return {
+      number,
+      status: 'updated',
+      issueUrl: issueUrl(updated.html_url),
+      count: entries.length,
+      reproduced: entries.filter((e) => e.replay.status === 'reproduced').length,
+      inconclusive: entries.filter((e) => e.replay.status === 'inconclusive').length,
+    };
+  }
   async function findExisting({ marker, draft }) {
-    const expected = draft && identity(draft.body);
+    const signature = draft && issueSignature(draft);
+    const expected = draft && !draft.evidence && identity(draft.body);
     let found;
     let oldest = Infinity;
     for (let index = 1; index <= 20; index++) {
@@ -126,7 +201,9 @@ export function createIssueExecutor({ request, api, pending }) {
       for (const issue of issues) {
         if (issue?.pull_request || issue?.user?.login !== ACCOUNT || typeof issue.body !== 'string') continue;
         const own = issue.body.split(/\r?\n/).includes(marker);
-        const exact = expected && issue.state === 'open' && identity(issue.body) === expected;
+        const exact =
+          issue.state === 'open' &&
+          (signature ? issue.body.split(/\r?\n/).includes(signature) : expected && identity(issue.body) === expected);
         if (!own && !exact) continue;
         const url = issueUrl(issue.html_url);
         if (issue.number !== Number(ISSUE_URL.exec(url)[1])) fail();
@@ -166,36 +243,35 @@ export function createIssueExecutor({ request, api, pending }) {
     const receiptId = receipt(response);
     if (typeof response.profile !== 'string' || response.profile.length > 64 || typeof response.cached !== 'boolean')
       fail();
-    const draft = renderIssue(response);
+    renderIssue(response);
     const intent = { version: 1, receiptId };
     // A GitHub outage during preflight is safe to retry. Drop the draft before
     // POST so an ambiguous write can only be reconciled by its marker.
     if (!saved) await pending.save({ ...intent, draft: response });
     await checkAuth();
     const marker = markerFor(receiptId);
-    const existing = await findExisting({ marker, draft });
+    const existing = await findExisting({ marker, draft: response });
     if (existing) {
       const reused = { ...intent, issueUrl: existing };
       await pending.save(reused);
       return acknowledge(reused);
     }
+    const draft = renderIssue(response, response.evidence ? await replay(response) : undefined);
+    const body = managedBody(draft, marker);
     await pending.save(intent);
-    const created = await api('POST', `repos/${UPSTREAM}/issues`, {
-      title: draft.title,
-      body: `${draft.body.trimEnd()}\n\n${marker}`,
-    });
+    const created = await api('POST', `repos/${UPSTREAM}/issues`, { title: draft.title, body });
     const url = issueUrl(created?.html_url);
     if (
       created?.user?.login !== ACCOUNT ||
       created?.number !== Number(ISSUE_URL.exec(url)[1]) ||
-      created?.body !== `${draft.body.trimEnd()}\n\n${marker}`
+      created?.body !== body
     )
       fail();
     const published = { ...intent, issueUrl: url };
     await pending.save(published);
     return acknowledge(published);
   }
-  return { poll, list, status };
+  return { poll, list, status, refresh, evidence };
 }
 
 async function secureRead(name, max) {
@@ -316,11 +392,22 @@ async function pendingStore() {
 if (import.meta.main) {
   try {
     const mode = process.argv[2];
-    if (process.argv.length > 3 || (mode !== undefined && mode !== '--list' && mode !== '--status'))
-      throw new Error('Invalid invocation');
     const executor = createIssueExecutor({ request: workerRequest, api: ghApi, pending: await pendingStore() });
-    const result =
-      mode === '--list' ? await executor.list() : mode === '--status' ? await executor.status() : await executor.poll();
+    let result;
+    if (
+      process.argv.length === 4 &&
+      ['--preview', '--refresh', '--evidence'].includes(mode) &&
+      /^[1-9]\d{0,8}$/.test(process.argv[3])
+    ) {
+      const number = Number(process.argv[3]);
+      result =
+        mode === '--evidence'
+          ? (await executor.evidence(number)).map((row) => row.draft?.evidence)
+          : await executor.refresh(number, mode === '--refresh');
+    } else if (process.argv.length === 3 && mode === '--list') result = await executor.list();
+    else if (process.argv.length === 3 && mode === '--status') result = await executor.status();
+    else if (mode === undefined) result = await executor.poll();
+    else throw new Error('Invalid invocation');
     console.log(JSON.stringify(result));
   } catch {
     console.error('Issue delivery unavailable');
